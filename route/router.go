@@ -53,6 +53,7 @@ type Router struct {
 	pauseManager                 pause.Manager
 	trackers                     []adapter.ConnectionTracker
 	platformInterface            adapter.PlatformInterface
+	loopRefusals                 loopRefusalLog
 	snifferPanics                snifferPanicLog
 }
 
