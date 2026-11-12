@@ -101,7 +101,12 @@ func (c *Conn) writeClientHello(b []byte, prefixLen int, serverName *MyServerNam
 	}
 	var splitIndexes []int
 	for i, split := range splits {
-		splitAt := rand.Intn(len(split))
+		// a name may have an empty label, the first one when it begins with a dot: the cut is
+		// then made where the label stands (podkop-engine)
+		var splitAt int
+		if len(split) > 0 {
+			splitAt = rand.Intn(len(split))
+		}
 		splitIndexes = append(splitIndexes, currentIndex+splitAt)
 		currentIndex += len(split)
 		if i != len(splits)-1 {
@@ -129,9 +134,13 @@ func (c *Conn) writeClientHello(b []byte, prefixLen int, serverName *MyServerNam
 			} else {
 				fragment = record[splitIndexes[i-1]:splitIndexes[i]]
 			}
-			buffer.Write(record[:3])
-			binary.Write(&buffer, binary.BigEndian, uint16(len(fragment)))
-			buffer.Write(fragment)
+			// a name that ends with a dot at the very end of the ClientHello: nothing is left
+			// after the last cut, and an empty record is not one a server takes (podkop-engine)
+			if len(fragment) > 0 {
+				buffer.Write(record[:3])
+				binary.Write(&buffer, binary.BigEndian, uint16(len(fragment)))
+				buffer.Write(fragment)
+			}
 			if i == len(splitIndexes) && len(trailing) > 0 {
 				buffer.Write(trailing)
 			}
@@ -146,6 +155,10 @@ func (c *Conn) writeClientHello(b []byte, prefixLen int, serverName *MyServerNam
 			} else {
 				payload = record[splitIndexes[i-1]:splitIndexes[i]]
 			}
+		}
+		if c.splitPacket && len(payload) == 0 {
+			// the empty last piece of a name that ends the ClientHello (podkop-engine)
+			continue
 		}
 		if c.splitPacket {
 			if c.tcpConn != nil && i != len(splitIndexes) {
