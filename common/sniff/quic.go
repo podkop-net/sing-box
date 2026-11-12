@@ -293,6 +293,14 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		}
 		frameLen = max(frameLen, fragment.offset+fragment.length)
 	}
+	// The reassembled CRYPTO data is a TLS ClientHello, whose record length is written just
+	// below as a uint16 — so the format already tops out at 65535 bytes. A stream of valid
+	// Initial packets whose contiguous CRYPTO data reaches past that is not a real handshake
+	// but an attempt to make the sniffer accumulate and re-copy unbounded data across packets.
+	// Refuse it; a genuine ClientHello is far smaller. This also keeps the int() conversion below in range on 32-bit builds.
+	if frameLen > 0xFFFF {
+		return os.ErrInvalid
+	}
 	buffer := buf.NewSize(5 + int(frameLen))
 	defer buffer.Release()
 	buffer.WriteByte(0x16)
