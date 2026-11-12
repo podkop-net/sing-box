@@ -43,6 +43,16 @@ func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) 
 	return spoof, method, nil
 }
 
+// spoofingConfig is a client configuration that may send a forged ClientHello first
+// (podkop-engine). A configuration that wraps another answers for it.
+type spoofingConfig interface {
+	spoofs() bool
+}
+
+func (c *STDClientConfig) spoofs() bool {
+	return c.spoof != ""
+}
+
 func applyTLSSpoof(conn net.Conn, spoof string, method tlsspoof.Method) (net.Conn, error) {
 	if spoof == "" {
 		return conn, nil

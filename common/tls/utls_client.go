@@ -456,3 +456,7 @@ func uTLSClientHelloID(name string) (utls.ClientHelloID, error) {
 		return utls.ClientHelloID{}, E.New("unknown uTLS fingerprint: ", name)
 	}
 }
+
+func (c *UTLSClientConfig) spoofs() bool {
+	return c.spoof != ""
+}
