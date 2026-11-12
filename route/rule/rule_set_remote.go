@@ -1,10 +1,8 @@
 package rule
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -13,13 +11,11 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
@@ -46,11 +42,20 @@ type RemoteRuleSet struct {
 	content        atomic.Pointer[ruleSetContent]
 	lastUpdated    time.Time
 	lastEtag       string
+	startedEmpty   bool
+	contentUnknown atomic.Bool
 	cacheFile      adapter.CacheFile
 	pauseManager   pause.Manager
 	access         sync.Mutex
 	callbacks      list.List[adapter.RuleSetUpdateCallback]
 	refs           atomic.Int32
+	// the updater's own: whether the last fetch loaded a list, and the failed updates
+	// since the last success (see fetchFailed)
+	fetchLoaded   bool
+	failures      int
+	failureLogged time.Time
+	// the size of the list it holds: big lists are updated one at a time (heavyRuleSetSize)
+	contentSize atomic.Int64
 }
 
 func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*RemoteRuleSet, error) {
@@ -100,21 +105,9 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	}
 	startContext.Register(transport)
 	s.httpClient = &http.Client{Transport: transport}
-	if s.cacheFile != nil {
-		savedSet := s.cacheFile.LoadRuleSet(s.tag)
-		if savedSet != nil {
-			if len(savedSet.URLHash) > 0 && !bytes.Equal(savedSet.URLHash, s.urlHash[:]) {
-				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
-			} else {
-				err = s.loadBytes(savedSet.Content)
-				if err != nil {
-					s.logger.Warn(E.Cause(err, "restore cached rule-set, will refetch"))
-				} else {
-					s.lastUpdated = savedSet.LastUpdated
-					s.lastEtag = savedSet.LastEtag
-				}
-			}
-		}
+	fallbacks, err := s.resolveFallbacks()
+	if err != nil {
+		return E.Cause(err, "create rule-set http client")
 	}
 	var loadedFromInitialPath bool
 	if s.lastUpdated.IsZero() && s.initialPath != "" {
@@ -130,15 +123,15 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 		}
 	}
 	if s.lastUpdated.IsZero() && !loadedFromInitialPath {
-		err = s.fetch(ctx, true)
-		if err != nil {
-			return E.Cause(err, "initial rule-set: ", s.tag)
-		}
+		s.startWithNothingLoaded(ctx)
 	}
 	return nil
 }
 
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
+	if s.contentUnknown.Load() {
+		return adapter.RuleSetMetadata{ContainsIPCIDRRule: true, ContainsNonIPCIDRRule: true}
+	}
 	return s.content.Load().metadata
 }
 
@@ -158,7 +151,7 @@ func (s *RemoteRuleSet) DecRef() {
 
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+		dropRules(&s.content)
 	}
 }
 
@@ -172,135 +165,6 @@ func (s *RemoteRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSet
 	s.access.Lock()
 	defer s.access.Unlock()
 	s.callbacks.Remove(element)
-}
-
-func (s *RemoteRuleSet) loadBytes(content []byte) error {
-	var (
-		ruleSet option.PlainRuleSetCompat
-		err     error
-	)
-	switch s.options.Format {
-	case C.RuleSetFormatSource:
-		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](content)
-		if err != nil {
-			return err
-		}
-	case C.RuleSetFormatBinary:
-		ruleSet, err = srs.Read(bytes.NewReader(content), false)
-		if err != nil {
-			return err
-		}
-	case C.RuleSetFormatText:
-		var skipped ruletext.Skipped
-		ruleSet, skipped, err = ruletext.ReadContext(s.ctx, content)
-		if err != nil {
-			return err
-		}
-		if skipped.Count > 0 {
-			s.logger.Warn("rule-set ", s.tag, ": ", skipped.Count, " line(s) are neither a domain nor an IP CIDR and are left out, the first: ", logText(E.New(skipped.First)))
-		}
-	default:
-		return E.New("unknown rule-set format: ", s.options.Format)
-	}
-	plainRuleSet, err := ruleSet.Upgrade()
-	if err != nil {
-		return err
-	}
-	rules := make([]adapter.HeadlessRule, len(plainRuleSet.Rules))
-	for i, ruleOptions := range plainRuleSet.Rules {
-		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
-		if err != nil {
-			return E.Cause(err, "parse rule_set.rules.[", i, "]")
-		}
-	}
-	metadata := buildRuleSetMetadata(plainRuleSet.Rules)
-	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
-	if err != nil {
-		return err
-	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
-	s.access.Lock()
-	callbacks := s.callbacks.Array()
-	s.access.Unlock()
-	for _, callback := range callbacks {
-		callback(s)
-	}
-	return nil
-}
-
-func (s *RemoteRuleSet) updateOnce() {
-	err := s.fetch(s.ctx, false)
-	if err != nil {
-		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-	} else {
-		s.Cleanup()
-	}
-}
-
-func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
-	s.logger.Debug("updating rule-set ", s.tag, " from URL: ", s.url)
-	request, err := http.NewRequest("GET", s.url, nil)
-	if err != nil {
-		return err
-	}
-	if s.lastEtag != "" {
-		request.Header.Set("If-None-Match", s.lastEtag)
-	}
-	if !isStart {
-		defer s.httpClient.CloseIdleConnections()
-	}
-	response, err := s.httpClient.Do(request.WithContext(ctx))
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	switch response.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotModified:
-		s.lastUpdated = time.Now()
-		if s.cacheFile != nil {
-			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
-			if savedRuleSet != nil {
-				savedRuleSet.LastUpdated = s.lastUpdated
-				savedRuleSet.URLHash = s.urlHash[:]
-				err = s.cacheFile.SaveRuleSet(s.tag, savedRuleSet)
-				if err != nil {
-					s.logger.Error("save rule-set updated time: ", err)
-					return nil
-				}
-			}
-		}
-		s.logger.Info("update rule-set ", s.tag, ": not modified")
-		return nil
-	default:
-		return E.New("unexpected status: ", response.Status)
-	}
-	content, err := io.ReadAll(response.Body)
-	if err != nil {
-		return err
-	}
-	err = s.loadBytes(content)
-	if err != nil {
-		return err
-	}
-	eTagHeader := response.Header.Get("Etag")
-	if eTagHeader != "" {
-		s.lastEtag = eTagHeader
-	}
-	s.lastUpdated = time.Now()
-	if s.cacheFile != nil {
-		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{
-			LastUpdated: s.lastUpdated,
-			Content:     content,
-			LastEtag:    s.lastEtag,
-			URLHash:     s.urlHash[:],
-		})
-		if err != nil {
-			s.logger.Error("save rule-set cache: ", err)
-		}
-	}
-	s.logger.Info("updated rule-set ", s.tag)
-	return nil
 }
 
 func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
@@ -328,8 +192,10 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.content.Store(&ruleSetContent{})
+	// cancel first: a parse that stores its content after this sees the end of ctx and drops
+	// it again (commitBytes)
 	s.cancel()
+	s.content.Store(&ruleSetContent{})
 	return nil
 }
 

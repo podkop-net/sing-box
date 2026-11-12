@@ -13,7 +13,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service/filemanager"
@@ -31,6 +30,7 @@ type LocalRuleSet struct {
 	fileFormat string
 	path       string
 	access     sync.Mutex
+	closed     bool
 	callbacks  list.List[adapter.RuleSetUpdateCallback]
 	refs       atomic.Int32
 }
@@ -84,6 +84,12 @@ func (s *LocalRuleSet) updateOnce() {
 }
 
 func (s *LocalRuleSet) reloadFile() error {
+	// one big list at a time (podkop-engine, rule_set_heavy.go)
+	release, err := parseTurnOfFile(s.ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var ruleSet option.PlainRuleSetCompat
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":
@@ -91,7 +97,7 @@ func (s *LocalRuleSet) reloadFile() error {
 		if err != nil {
 			return err
 		}
-		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](content)
+		ruleSet, err = domainset.ReadSourceContext(s.ctx, content)
 		if err != nil {
 			return err
 		}
@@ -139,8 +145,14 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+	// under the lock Close takes: a reload does not give a closed set its rules back
 	s.access.Lock()
+	if s.closed {
+		// a reload the watcher had already started when the set was closed
+		s.access.Unlock()
+		return nil
+	}
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
@@ -169,7 +181,7 @@ func (s *LocalRuleSet) DecRef() {
 
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+		dropRules(&s.content)
 	}
 }
 
@@ -186,7 +198,10 @@ func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetU
 }
 
 func (s *LocalRuleSet) Close() error {
+	s.access.Lock()
+	s.closed = true
 	s.content.Store(&ruleSetContent{})
+	s.access.Unlock()
 	return nil
 }
 
