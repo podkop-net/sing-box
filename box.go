@@ -509,9 +509,19 @@ func (s *Box) PreStart() error {
 }
 
 func (s *Box) Start() error {
-	err := s.start()
+	err := s.StartWithoutClose()
 	if err != nil {
 		s.Close()
+	}
+	return err
+}
+
+// StartWithoutClose is Start that leaves a box whose start failed as it is: the caller
+// closes it, and may bound how long that takes (podkop-engine). Start closes it at once,
+// and a component whose Close does not return holds Start with it.
+func (s *Box) StartWithoutClose() error {
+	err := s.start()
+	if err != nil {
 		return err
 	}
 	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
@@ -553,6 +563,11 @@ func (s *Box) preStart() error {
 	}
 	s.scope.Add(s.logFactory.Close)
 	applyDebugOptions(s.debugOptions)
+	stopMemoryLimit := startMemoryLimit(s.logger, s.debugOptions)
+	s.scope.Add(func() error {
+		stopMemoryLimit()
+		return nil
+	})
 	debugHTTPServer, err := startDebugHTTPServer(s.logger, s.debugOptions)
 	if err != nil {
 		return err
