@@ -160,3 +160,14 @@ type URLTestGroup interface {
 	URLTest(ctx context.Context) (map[string]uint16, error)
 	PerformUpdateCheck()
 }
+
+// OutboundChooser is a group that chooses the outbound of each connection itself
+// (podkop-engine): its choice for one connection may be another than Selected tells, the
+// member of a balance the source of the connection falls on, or another member while the
+// test of the selected one is pending. The router asks for the choice when it routes a
+// connection, puts it in the chain it records, and dials through the group with the context
+// it got back: the group then dials the outbound it chose, so that the records name the
+// outbound the connection went through. nil when the group has no outbound for the network.
+type OutboundChooser interface {
+	ChooseOutbound(ctx context.Context, network string) (context.Context, Outbound)
+}
