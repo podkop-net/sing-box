@@ -43,6 +43,16 @@ func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) 
 	return spoof, method, nil
 }
 
+// spoofingConfig is a client configuration that may send a forged ClientHello first
+// (podkop-engine). A configuration that wraps another answers for it.
+type spoofingConfig interface {
+	spoofs() bool
+}
+
+func (c *STDClientConfig) spoofs() bool {
+	return c.spoof != ""
+}
+
 func applyTLSSpoof(conn net.Conn, spoof string, method tlsspoof.Method) (net.Conn, error) {
 	if spoof == "" {
 		return conn, nil
@@ -194,17 +204,9 @@ func (d *defaultDialer) DialTLSContext(ctx context.Context, destination M.Socksa
 }
 
 func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, config Config) (Conn, error) {
-	conn, err := d.dialer.DialContext(ctx, N.NetworkTCP, destination)
-	if err != nil {
-		return nil, err
-	}
-	tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
-	if err != nil {
-		if !errors.Is(err, errRealityVerificationFailed) {
-			conn.Close()
-		}
-		return nil, err
-	}
+	// podkop-engine: the dial with its ClientHello watched and the fingerprint fallback
+	// (dial_fallback.go)
+	return d.dialFallback(ctx, destination, config)
 }
 
 func (d *defaultDialer) Upstream() any {
