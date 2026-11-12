@@ -65,14 +65,14 @@ require (
 	github.com/vishvananda/netns v0.0.5
 	go.uber.org/zap v1.27.1
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba
-	golang.org/x/crypto v0.55.0
+	golang.org/x/crypto v0.57.0
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f
-	golang.org/x/mod v0.38.0
+	golang.org/x/mod v0.41.0
 	golang.org/x/net v0.58.0
-	golang.org/x/sync v0.22.0
+	golang.org/x/sync v0.23.0
 	golang.org/x/sys v0.49.0
-	golang.org/x/term v0.45.0
-	golang.org/x/text v0.41.0
+	golang.org/x/term v0.46.0
+	golang.org/x/text v0.42.0
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10
 	google.golang.org/grpc v1.79.1
 	google.golang.org/protobuf v1.36.11
@@ -184,10 +184,34 @@ require (
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
-	golang.org/x/tools v0.48.0 // indirect
+	golang.org/x/tools v0.49.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20251202230838-ff82c1b0f217 // indirect
 	lukechampine.com/blake3 v1.3.0 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
+
+replace github.com/sagernet/sing-vmess => github.com/FiyeroT/sing-vmess v0.2.9-pdk.5
+
+// Chrome's QUIC ClientHello in the order of the CPU: ChaCha20 first without AES hardware, as Chrome
+// does; the count of the peer's packets of a connection (ConnectionStats)
+replace github.com/sagernet/quic-go => github.com/podkop-net/quic-go v0.61.0-sing-box-mod.16-pdk.3
+
+// the statistics of the current QUIC connection of a hysteria2 or tuic client; the port mapping of a
+// realm left out of a build with podkop_slim
+replace github.com/sagernet/sing-quic => github.com/podkop-net/sing-quic v0.7.2-pdk.6
+
+// a private key for every classical key share of a ClientHello (Firefox completes the handshake
+// with a server that picks its P-256 share), the server's Certificate hashed as received (a server
+// that sends signed_certificate_timestamp before status_request is verified)
+replace github.com/metacubex/utls => github.com/podkop-net/utls v1.9.0-alpha.1-pdk.2
+
+// 32-bit MIPS only: Poly1305 on 26-bit limbs (one 32 x 32 -> 64-bit multiply per product) and a
+// ChaCha20 quarter round the compiler inlines, and on mipsle the assembly of both from Go CL 585755
+// (the form of ChaCha20 chosen from the CPU); every other target builds x/crypto v0.57.0 as it is
+replace golang.org/x/crypto => github.com/podkop-net/crypto v0.57.0-pdk.3
+
+// NaiveProxy (with_naive_outbound): upstream's main with the generated headers, and the receive windows of a
+// stream and of the connection apart. The modules cronet-go/all and cronet-go/lib/... stay upstream's
+replace github.com/sagernet/cronet-go => github.com/podkop-net/cronet-go v0.0.0-pdk.1
