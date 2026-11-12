@@ -301,6 +301,14 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	if err != nil {
 		common.Close(source, destination)
 	} else {
+		if direction {
+			if marker, isMarker := common.Cast[adapter.RemoteEOFMarker](destination); isMarker {
+				marker.MarkRemoteEOF()
+			}
+		} else if marker, isMarker := common.Cast[adapter.LocalEOFMarker](source); isMarker {
+			// podkop-engine: the client ended first (common/trafficcontrol)
+			marker.MarkLocalEOF()
+		}
 		destinationWriter, _ := N.UnwrapCountWriter(destination, nil)
 		duplexDst, isDuplex := N.UnwrapWriter(destinationWriter).(N.WriteCloser)
 		if isDuplex {

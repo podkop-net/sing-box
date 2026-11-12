@@ -75,6 +75,14 @@ func (d *defaultDialer) dialFallback(ctx context.Context, destination M.Socksadd
 		}
 		tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
 		unanswered := watch.stop()
+		if fallback == nil && !tunnel {
+			// the fallback is off, so nothing else records the outcome for the block detector.
+			// Only for a direct dial: a handshake through a detour times out on the tunnel, not
+			// on the server's path, so recording it would feed the detector a false failure.
+			if recorder, ok := d.config.(detectRecorder); ok {
+				recorder.recordDetectOutcome(ctx, destination, err)
+			}
+		}
 		// a handshake that completed in the instant the watch gave the connection up has
 		// a closed socket under it
 		if err == nil && !unanswered {
