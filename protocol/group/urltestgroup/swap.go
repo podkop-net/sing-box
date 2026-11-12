@@ -4,7 +4,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/group"
 	"net"
 	"sync"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/bufio"
@@ -51,15 +50,17 @@ func (s *URLTest) TakeOver(previous adapter.Outbound) {
 	if selected := from.selectedOutboundUDP.Load(); selected != nil && shared[selected] {
 		g.selectedOutboundUDP.Store(selected)
 	}
-	if frozen := from.frozen.Load(); len(frozen) > 0 {
-		kept := make(map[string]time.Time)
-		for tag, at := range frozen {
-			if sharedTags[tag] {
-				kept[tag] = at
+	from.states.Range(func(key, value any) bool {
+		if at, isFrozen := value.(*memberState).frozen.load(); isFrozen && sharedTags[key.(string)] {
+			state := g.state(key.(string))
+			state.frozenSlow.Store(value.(*memberState).frozenSlow.Load())
+			if _, wasHeld := state.frozen.load(); !wasHeld {
+				g.held.Add(1)
 			}
+			state.frozen.store(at)
 		}
-		g.frozen.Store(kept)
-	}
+		return true
+	})
 	// a group in use goes on as one: its loss probes do not wait for the next connection
 	g.lastUse.Store(from.lastUse.Load())
 	g.usedSince.Store(from.usedSince.Load())
@@ -97,7 +98,14 @@ func (s *URLTest) ReleaseMembers() {
 	g.access.Lock()
 	g.outbounds, g.fallbacks, g.members = nil, nil, nil
 	g.access.Unlock()
-	g.frozen.Store(nil)
+	// under the lock of the freezes: a download test of the group may still end
+	g.frozenAccess.Lock()
+	g.states.Range(func(_, value any) bool {
+		value.(*memberState).frozen.clear()
+		return true
+	})
+	g.held.Store(0)
+	g.frozenAccess.Unlock()
 }
 
 // MembersInUse are the members the connections the group dialed that are open go through.
@@ -121,7 +129,7 @@ func (s *URLTest) MembersInUse() []adapter.Outbound {
 func (g *URLTestGroup) checkUntested() {
 	var untested []adapter.Outbound
 	for _, member := range g.members {
-		if g.history.LoadURLTestHistory(group.RealTag(member, N.NetworkTCP)) == nil {
+		if !g.alive(group.RealTag(member, N.NetworkTCP)) {
 			untested = append(untested, member)
 		}
 	}
