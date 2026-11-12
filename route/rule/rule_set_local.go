@@ -102,7 +102,16 @@ func (s *LocalRuleSet) reloadFile() error {
 			return err
 		}
 		defer setFile.Close()
-		ruleSet, err = srs.Read(setFile, false)
+		ruleSet, err = srs.ReadSets(contextReader{s.ctx, setFile})
+		if err != nil {
+			return err
+		}
+	case C.RuleSetFormatText:
+		content, err := filemanager.ReadFile(s.ctx, s.path)
+		if err != nil {
+			return err
+		}
+		ruleSet, _, err = ruletext.ReadContext(s.ctx, content)
 		if err != nil {
 			return err
 		}
