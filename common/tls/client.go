@@ -203,6 +203,13 @@ func (d *defaultDialer) DialTLSContext(ctx context.Context, destination M.Socksa
 	return d.dialContext(ctx, destination, retryConfig)
 }
 
+// detectRecorder is a TLS client that records for the block detector what a handshake met. It is
+// used only when the fingerprint fallback is off, since the fallback records the outcome itself;
+// implemented by the REALITY client (podkop-engine).
+type detectRecorder interface {
+	recordDetectOutcome(ctx context.Context, destination M.Socksaddr, handshakeErr error)
+}
+
 func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, config Config) (Conn, error) {
 	// podkop-engine: the dial with its ClientHello watched and the fingerprint fallback
 	// (dial_fallback.go)
