@@ -1253,10 +1253,12 @@ func (r *Router) exchangeLegacy(ctx context.Context, exchangeCtx *dnsExchangeCon
 			} else if errors.Is(err, ErrResponseRejected) {
 				rejected = true
 				r.logger.DebugContext(ctx, E.Cause(err, "response rejected for ", FormatQuestion(message.Question[0].String())))
-			} else if len(message.Question) > 0 {
-				r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
-			} else {
-				r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for <empty query>"))
+			} else if !IsLoggedFailure(err) {
+				if len(message.Question) > 0 {
+					r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+				} else {
+					r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for <empty query>"))
+				}
 			}
 		}
 		if responseCheck != nil && rejected {
@@ -1282,7 +1284,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	} else if !exchangeCtx.legacyDNSMode {
 		exchangeResult := r.exchangeWithRules(ctx, exchangeCtx.rules, message, options, true)
 		response, transport, err = exchangeResult.response, exchangeResult.transport, exchangeResult.err
-		if err != nil && exchangeResult.rejectAction == nil {
+		if err != nil && exchangeResult.rejectAction == nil && !IsLoggedFailure(err) {
 			r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
 		}
 	} else {
@@ -1311,7 +1313,7 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
-			if result.err != nil && result.rejectAction == nil {
+			if result.err != nil && result.rejectAction == nil && !IsLoggedFailure(result.err) {
 				r.logger.ErrorContext(ctx, E.Cause(result.err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
 			}
 			r.finishExchangeAsync(message, options, result.transport, result.response, result.err, callback)
