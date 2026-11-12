@@ -44,8 +44,8 @@ func TestURLTestTakeOver(t *testing.T) {
 	old := newSwapGroup(t, history, link, a, b)
 	old.group.performUpdateCheck()
 	require.Equal(t, "a", old.group.selectedOutboundTCP.Load().Tag())
-	old.group.setFrozen("a", time.Now())
-	old.group.setFrozen("b", time.Now())
+	old.group.setFrozen("a", time.Now(), false)
+	old.group.setFrozen("b", time.Now(), false)
 
 	// b is another object under its tag now, c is new and faster than a by far once tested
 	b2 := newTestMember(C.TypeVLESS, "b", dialWorking)
@@ -54,8 +54,8 @@ func TestURLTestTakeOver(t *testing.T) {
 	next.TakeOver(old)
 	require.Same(t, adapter.Outbound(a), next.group.selectedOutboundTCP.Load())
 	require.Same(t, adapter.Outbound(a), next.group.selectedOutboundUDP.Load())
-	require.Contains(t, next.group.frozen.Load(), "a")
-	require.NotContains(t, next.group.frozen.Load(), "b", "b is another server now")
+	require.Contains(t, frozenTags(next.group), "a")
+	require.NotContains(t, frozenTags(next.group), "b", "b is another server now")
 
 	history.DeleteURLTestHistory("b") // as the backend forgets the result of a changed server
 	next.group.PostStart()
