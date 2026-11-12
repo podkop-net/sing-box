@@ -178,15 +178,33 @@ func describeRuleSetBody(response *http.Response, size int64, sample []byte) str
 	return description.String()
 }
 
-// fetch downloads the list through the http client of the rule-set; the start deadline bounds the
-// download of the start.
+// fetch downloads the list through the http client of the rule-set and, while that fails, through
+// each of its fallback clients in turn. Each way has the whole stall timeout of its own; the start
+// deadline bounds them all. The error is that of every way.
 func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if isStart {
 		var stop context.CancelFunc
 		ctx, stop = context.WithTimeout(ctx, ruleSetStartDeadline)
 		defer stop()
 	}
-	return s.fetchThrough(ctx, s.httpClient, isStart)
+	err := s.fetchThrough(ctx, s.httpClient, isStart)
+	if err == nil || len(s.fallbacks) == 0 {
+		return err
+	}
+	errs := []error{err}
+	for _, fallback := range s.fallbacks {
+		if s.ctx.Err() != nil || ctx.Err() != nil {
+			break
+		}
+		s.logger.Info("update rule-set ", s.tag, " through http_client[", fallback.tag, "]: ", logText(err))
+		err = s.fetchThrough(ctx, fallback.client, isStart)
+		if err == nil {
+			return nil
+		}
+		err = E.Cause(err, "http_client[", fallback.tag, "]")
+		errs = append(errs, err)
+	}
+	return E.Errors(errs...)
 }
 
 // fetchThrough downloads the list through client.
