@@ -17,7 +17,7 @@ func logCachedResponse(logger logger.ContextLogger, ctx context.Context, respons
 	logger.DebugContext(ctx, "cached ", domain, " ", dns.RcodeToString[response.Rcode], " ", ttl)
 	for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
 		for _, record := range recordList {
-			logger.InfoContext(ctx, "cached ", dns.Type(record.Header().Rrtype).String(), " ", FormatQuestion(record.String()))
+			logger.InfoContext(ctx, "cached ", RecordLine{record})
 		}
 	}
 }
@@ -30,7 +30,7 @@ func logOptimisticResponse(logger logger.ContextLogger, ctx context.Context, res
 	logger.DebugContext(ctx, "optimistic ", domain, " ", dns.RcodeToString[response.Rcode])
 	for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
 		for _, record := range recordList {
-			logger.InfoContext(ctx, "optimistic ", dns.Type(record.Header().Rrtype).String(), " ", FormatQuestion(record.String()))
+			logger.InfoContext(ctx, "optimistic ", RecordLine{record})
 		}
 	}
 }
@@ -43,7 +43,7 @@ func logExchangedResponse(logger logger.ContextLogger, ctx context.Context, resp
 	logger.DebugContext(ctx, "exchanged ", domain, " ", dns.RcodeToString[response.Rcode], " ", ttl)
 	for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
 		for _, record := range recordList {
-			logger.InfoContext(ctx, "exchanged ", dns.Type(record.Header().Rrtype).String(), " ", FormatQuestion(record.String()))
+			logger.InfoContext(ctx, "exchanged ", RecordLine{record})
 		}
 	}
 }
@@ -56,7 +56,7 @@ func logRefreshedResponse(logger logger.ContextLogger, ctx context.Context, resp
 	logger.DebugContext(ctx, "refreshed ", domain, " ", dns.RcodeToString[response.Rcode], " ", ttl)
 	for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
 		for _, record := range recordList {
-			logger.InfoContext(ctx, "refreshed ", dns.Type(record.Header().Rrtype).String(), " ", FormatQuestion(record.String()))
+			logger.InfoContext(ctx, "refreshed ", RecordLine{record})
 		}
 	}
 }
@@ -67,7 +67,7 @@ func logRejectedResponse(logger logger.ContextLogger, ctx context.Context, respo
 	}
 	for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
 		for _, record := range recordList {
-			logger.InfoContext(ctx, "rejected ", dns.Type(record.Header().Rrtype).String(), " ", FormatQuestion(record.String()))
+			logger.InfoContext(ctx, "rejected ", RecordLine{record})
 		}
 	}
 }
