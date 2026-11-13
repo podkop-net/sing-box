@@ -40,8 +40,10 @@ type RemoteRuleSet struct {
 	updateInterval time.Duration
 	httpClient     *http.Client
 	// the clients a fetch that failed through httpClient is repeated through, in order
-	// (option.HTTPClientOptions.Fallback)
+	// (option.HTTPClientOptions.Fallback); the downloader of the http client when it has
+	// outbounds (adapter.HTTPDownloaders)
 	fallbacks      []ruleSetFallback
+	downloader     adapter.HTTPDownloader
 	content        atomic.Pointer[ruleSetContent]
 	lastUpdated    time.Time
 	lastEtag       string
@@ -115,6 +117,14 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	for _, fallback := range fallbacks {
 		startContext.Register(fallback.Transport)
 		s.fallbacks = append(s.fallbacks, ruleSetFallback{tag: fallback.Tag, client: &http.Client{Transport: fallback.Transport}})
+	}
+	s.downloader, err = s.resolveDownloader()
+	if err != nil {
+		return E.Cause(err, "create rule-set http client")
+	}
+	if s.downloader != nil {
+		// the downloads of the start share the connections of the ways, closed when it is over
+		startContext.Register(s.downloader.Hold())
 	}
 	s.loadCached()
 	var loadedFromInitialPath bool

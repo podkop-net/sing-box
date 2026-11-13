@@ -97,3 +97,38 @@ func TestRemoteRuleSetFetchFallbackAllFail(t *testing.T) {
 	}
 	require.Empty(t, set.content.Load().rules)
 }
+
+// A "not found" of the server of the list itself (over HTTPS nothing on the way can have
+// said it) ends the download: the fallback clients would be told the same. Over plain HTTP
+// they are still asked.
+func TestRemoteRuleSetFetchNotFoundIsFinal(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no such list", http.StatusNotFound)
+	})
+	for _, testCase := range []struct {
+		name      string
+		newServer func(http.Handler) *httptest.Server
+		asked     bool
+	}{
+		{"https", httptest.NewTLSServer, false},
+		{"http", httptest.NewServer, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			server := testCase.newServer(handler)
+			defer server.Close()
+			var fallbackAsked atomic.Bool
+			set := newTestRuleSet(server.URL)
+			set.options.Format = C.RuleSetFormatSource
+			set.httpClient = server.Client()
+			set.fallbacks = []ruleSetFallback{{tag: "via-a", client: &http.Client{Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					fallbackAsked.Store(true)
+					return nil, errors.New("via-a refused")
+				},
+			}}}}
+			err := set.fetch(context.Background(), false)
+			require.ErrorContains(t, err, "404")
+			require.Equal(t, testCase.asked, fallbackAsked.Load())
+		})
+	}
+}
