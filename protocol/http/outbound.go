@@ -26,7 +26,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 type Outbound struct {
 	outbound.Adapter
 	logger logger.ContextLogger
-	client *sHTTP.Client
+	client N.Dialer
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.HTTPOutboundOptions) (adapter.Outbound, error) {
@@ -47,14 +47,16 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHTTP, tag, []string{N.NetworkTCP}, options.DialerOptions),
 		logger:  logger,
-		client: sHTTP.NewClient(sHTTP.Options{
+		// a proxy that accepts and answers nothing ends the dial after C.TCPTimeout, as the
+		// client of sing did up to 1.14.6 (podkop-engine)
+		client: dialer.NewHandshakeTimeout(sHTTP.NewClient(sHTTP.Options{
 			Dialer:   detour,
 			Server:   options.ServerOptions.Build(),
 			Username: options.Username,
 			Password: options.Password,
 			Path:     options.Path,
 			Headers:  options.Headers.Build(),
-		}),
+		}), C.TCPTimeout),
 	}, nil
 }
 
