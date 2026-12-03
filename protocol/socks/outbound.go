@@ -30,7 +30,7 @@ type Outbound struct {
 	outbound.Adapter
 	dnsRouter adapter.DNSRouter
 	logger    logger.ContextLogger
-	client    *socks.Client
+	client    N.Dialer
 	resolve   bool
 	uotClient *uot.Client
 }
@@ -50,11 +50,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	// a proxy that accepts and answers nothing ends the dial after C.TCPTimeout, as the client
+	// of sing did up to 1.14.6 (podkop-engine)
 	outbound := &Outbound{
 		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeSOCKS, tag, options.Network.Build(), options.DialerOptions),
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		logger:    logger,
-		client:    socks.NewClient(outboundDialer, options.ServerOptions.Build(), version, options.Username, options.Password),
+		client:    dialer.NewHandshakeTimeout(socks.NewClient(outboundDialer, options.ServerOptions.Build(), version, options.Username, options.Password), C.TCPTimeout),
 		resolve:   version == socks.Version4,
 	}
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
