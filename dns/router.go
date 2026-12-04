@@ -1513,6 +1513,9 @@ func (r *Router) ResetNetwork() {
 	if r.providers != nil {
 		r.providers.forget() // the output device may have changed
 	}
+	if client, isClient := r.client.(*Client); isClient {
+		client.silent.reset()
+	}
 }
 
 func defaultRuleNeedsLegacyDNSModeFromAddressFilter(rule option.DefaultDNSRule) bool {

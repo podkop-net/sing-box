@@ -112,6 +112,8 @@ func (h *dnsNatHandler) NewPacketEx(buffer *buf.Buffer, destination M.Socksaddr)
 	// DNS rules and the exchange are deeper than the stack a new goroutine has.
 	warm.Go(func() {
 		h.router.dns.ExchangeAsync(adapter.WithContext(h.ctx, &metadata), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, exchangeErr error) {
+			// a failed exchange is answered SERVFAIL (dns/client_silent.go)
+			response, exchangeErr = dns.FailureResponse(&message, response, exchangeErr)
 			if exchangeErr == nil {
 				exchangeErr = h.router.writeDNSPacketResponse(&message, response, h.conn, destination)
 			}

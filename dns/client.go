@@ -53,6 +53,7 @@ type Client struct {
 	cacheLock         compatible.Map[dnsExchangeKey, chan struct{}]
 	backgroundRefresh compatible.Map[dnsCacheKey, struct{}]
 	failures          failureLog
+	silent            silentServers
 	ipv6IfNoIPv4      bool
 }
 
@@ -767,7 +768,7 @@ func stripDNSPadding(response *dns.Msg) {
 }
 
 func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg) (*dns.Msg, error) {
-	response, err := c.exchangeTransport(ctx, transport, message)
+	response, err := c.exchangeWatched(ctx, transport, message)
 	if err == nil {
 		stripDNSPadding(response)
 		return response, nil
@@ -780,7 +781,7 @@ func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNST
 }
 
 func (c *Client) exchangeToTransportAsync(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, callback func(response *dns.Msg, err error)) {
-	c.exchangeTransportAsync(ctx, transport, message, func(response *dns.Msg, err error) {
+	c.exchangeWatchedAsync(ctx, transport, message, func(response *dns.Msg, err error) {
 		if err == nil {
 			stripDNSPadding(response)
 			callback(response, nil)
