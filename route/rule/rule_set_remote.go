@@ -104,6 +104,11 @@ func (s *RemoteRuleSet) String() string {
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
 	s.cacheFile = service.FromContext[adapter.CacheFile](s.ctx)
+	if adapter.CacheFileUnopened(s.cacheFile) {
+		// it has told so itself: the set is downloaded at every start, and nothing is said
+		// for each save the file would refuse
+		s.cacheFile = nil
+	}
 	transport, err := s.resolveTransport()
 	if err != nil {
 		return E.Cause(err, "create rule-set http client")

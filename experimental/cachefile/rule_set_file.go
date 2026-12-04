@@ -38,6 +38,9 @@ const ruleSetFileSuffix = ".rule-sets"
 const ruleSetFileWriting = ".new"
 
 func (c *CacheFile) ruleSetDirectory() string {
+	// podkop-engine: the path changes when the cache moves (runtime_file.go)
+	c.dbAccess.RLock()
+	defer c.dbAccess.RUnlock()
 	return c.path + ruleSetFileSuffix
 }
 

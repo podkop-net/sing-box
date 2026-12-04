@@ -61,6 +61,7 @@ type CacheFile struct {
 	optimisticTimeout  time.Duration
 	DB                 *bbolt.DB
 	dbAccess           sync.RWMutex
+	startErr           error // podkop-engine: why the file was not opened (start_error.go)
 	saveFakeIPAccess   sync.RWMutex
 	saveDomain         map[netip.Addr]string
 	saveAddress4       map[string]netip.Addr
@@ -69,6 +70,14 @@ type CacheFile struct {
 	saveRDRC           map[saveCacheKey]bool
 	saveDNSCacheAccess sync.RWMutex
 	saveDNSCache       map[saveCacheKey]saveDNSCacheEntry
+	// podkop-engine: why the cache moved to its runtime path (path is that one then), nil while
+	// it is at the configured one; moveDone: it moved, tried to, found it could not leave the
+	// filesystem, starts at its runtime path, or closed, and does not move again; movedFrom,
+	// movedTo: the databases of a move during the run (runtime_file.go). Under dbAccess, as
+	// path once the cache has started.
+	moved              error
+	moveDone           bool
+	movedFrom, movedTo *bbolt.DB
 }
 
 type saveCacheKey struct {
@@ -147,12 +156,18 @@ func (c *CacheFile) SetDisableExpire(disableExpire bool) {
 func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
-		err := c.start()
+		// podkop-engine: at the configured path or at the runtime one (runtime_file.go)
+		err := c.startWhereItIs()
 		if err != nil {
-			return err
+			// podkop-engine: the box starts without the file (start_error.go)
+			c.startFailed(err)
 		}
 		scope.Add(func() error {
-			db := c.database()
+			// podkop-engine: a cache that closes does not move any more (runtime_file.go)
+			c.dbAccess.Lock()
+			c.moveDone = true
+			db := c.DB
+			c.dbAccess.Unlock()
 			if db == nil {
 				return nil
 			}
@@ -220,28 +235,33 @@ func (c *CacheFile) start() error {
 		db.Close()
 		return E.Cause(err, "platform chown")
 	}
-	err = db.Batch(func(tx *bbolt.Tx) error {
-		return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
-			if name[0] == 0 {
-				return b.ForEachBucket(func(k []byte) error {
-					bucketName := string(k)
-					if !common.Contains(bucketNameList, bucketName) {
-						_ = b.DeleteBucket(name)
+	// podkop-engine: the buckets are looked at first, and the transaction that deletes is
+	// made only when one is unknown: a write transaction writes its pages to the file
+	// whether or not it changed anything, at every start (start_error.go)
+	if hasUnknownBuckets(db) {
+		err = db.Batch(func(tx *bbolt.Tx) error {
+			return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
+				if name[0] == 0 {
+					return b.ForEachBucket(func(k []byte) error {
+						bucketName := string(k)
+						if !common.Contains(bucketNameList, bucketName) {
+							_ = b.DeleteBucket(name)
+						}
+						return nil
+					})
+				} else {
+					bucketName := string(name)
+					if !(common.Contains(bucketNameList, bucketName) || strings.HasPrefix(bucketName, fakeipBucketPrefix)) {
+						_ = tx.DeleteBucket(name)
 					}
-					return nil
-				})
-			} else {
-				bucketName := string(name)
-				if !(common.Contains(bucketNameList, bucketName) || strings.HasPrefix(bucketName, fakeipBucketPrefix)) {
-					_ = tx.DeleteBucket(name)
 				}
-			}
-			return nil
+				return nil
+			})
 		})
-	})
-	if err != nil {
-		db.Close()
-		return err
+		if err != nil {
+			db.Close()
+			return err
+		}
 	}
 	c.DB = db
 	c.moveRuleSetsToFiles()
@@ -285,7 +305,13 @@ func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {
 			err = E.New("database corrupted: ", r)
 		}
 	}()
-	return db.View(fn)
+	err = db.View(fn)
+	// podkop-engine: a read of a database the cache moved away from reads the one it moved
+	// to (runtime_file.go)
+	if err != nil && c.moveAfter(db, nil) {
+		return c.view(fn)
+	}
+	return err
 }
 
 func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
@@ -306,6 +332,11 @@ func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
 		c.resetDB(db, panicErr.Reason)
 		return E.New("database corrupted: ", panicErr.Reason)
 	}
+	// podkop-engine: a write the storage refused moves the cache, and is made again where it
+	// moved, as is one made while it moved (runtime_file.go)
+	if c.moveAfter(db, err) {
+		return c.batch(fn)
+	}
 	return err
 }
 
@@ -321,7 +352,12 @@ func (c *CacheFile) update(fn func(tx *bbolt.Tx) error) (err error) {
 			err = E.New("database corrupted: ", r)
 		}
 	}()
-	return db.Update(fn)
+	err = db.Update(fn)
+	// podkop-engine: as in batch (runtime_file.go)
+	if c.moveAfter(db, err) {
+		return c.update(fn)
+	}
+	return err
 }
 
 func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
@@ -517,6 +553,13 @@ func (c *CacheFile) StoreRuleSetChecked(tag string, at time.Time) error {
 }
 
 // SaveRuleSet keeps the content of a rule set in a file of its own (rule_set_file.go).
+// When the storage refuses the file, the cache moves and the save is made again there, as
+// is one made while the cache moved (runtime_file.go).
 func (c *CacheFile) SaveRuleSet(tag string, set *adapter.SavedBinary) error {
-	return c.saveRuleSetFile(tag, set)
+	db := c.database()
+	err := c.saveRuleSetFile(tag, set)
+	if c.moveAfter(db, err) {
+		err = c.saveRuleSetFile(tag, set)
+	}
+	return err
 }

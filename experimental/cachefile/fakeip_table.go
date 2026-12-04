@@ -145,7 +145,14 @@ func (c *CacheFile) FakeIPSaveChanges(puts map[netip.Addr]string, deletes []neti
 // database itself, read as view, batch and update read it. resetDB replaces a damaged
 // database with a new one, bbolt.Open gives a new *bbolt.DB, or with none (nil) when that
 // fails. A caller that keeps the value it compares with keeps that database from being
-// freed, so no later one can have its address.
+// freed, so no later one can have its address. A move of the cache to its runtime path
+// carries all that was saved: the database it moved from stays the value
+// (runtime_file.go).
 func (c *CacheFile) FakeIPGeneration() any {
-	return c.database()
+	c.dbAccess.RLock()
+	defer c.dbAccess.RUnlock()
+	if c.movedTo != nil && c.DB == c.movedTo {
+		return c.movedFrom
+	}
+	return c.DB
 }
