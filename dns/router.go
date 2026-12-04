@@ -58,6 +58,9 @@ type Router struct {
 	providers *providerSet
 	// ipv6IfNoIPv4 is dns.ipv6_if_no_ipv4 (podkop-engine, dns/client_ipv6.go)
 	ipv6IfNoIPv4 bool
+	// addressOnly: the rule-sets of addresses only told in the log (podkop-engine,
+	// address_only_rule_set.go)
+	addressOnly addressOnlyWarnings
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions) (*Router, error) {
@@ -215,6 +218,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
 		for _, warning := range validationWarnings {
 			r.logger.Warn(warning)
 		}
+		r.warnAddressOnlyRuleSets(router)
 	}
 	err = validateRuleActionServers(r.rawRules, r.transport)
 	if err != nil {
@@ -252,6 +256,7 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
 	if len(r.rawRules) == 0 {
 		return nil
 	}
+	r.warnAddressOnlyUpdate(tag, metadata)
 	router := service.FromContext[adapter.Router](r.ctx)
 	if router == nil {
 		return E.New("router service not found")
@@ -1768,9 +1773,9 @@ func validateLegacyDNSModeDisabledDefaultRule(router adapter.Router, rule option
 			if err != nil {
 				return dnsRuleResponseUse{}, err
 			}
-			if metadata.ContainsIPCIDRRule && !metadata.ContainsNonIPCIDRRule {
-				return dnsRuleResponseUse{}, E.New(deprecated.OptionLegacyDNSAddressFilter.MessageWithLink())
-			}
+			// podkop-engine: a set of addresses only matches nothing here and is told in the
+			// log, where upstream refuses it (address_only_rule_set.go)
+			_ = metadata
 		}
 	}
 	if rule.RuleSetIPCIDRAcceptEmpty { //nolint:staticcheck
