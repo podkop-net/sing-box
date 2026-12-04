@@ -19,7 +19,9 @@ var (
 	helloSafari26_3 = utls.ClientHelloID{Client: "Safari", Version: "26.3"}
 )
 
-func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID) (*utls.UConn, error) {
+// newUClient makes the uTLS connection of a fingerprint. chachaFirst: a fingerprint of the
+// Chrome family is the one of a CPU without AES hardware (utls.cipher_order).
+func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chachaFirst bool) (*utls.UConn, error) {
 	var spec *utls.ClientHelloSpec
 	switch {
 	case id == helloFirefox148:
@@ -45,6 +47,9 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID) (*utl
 		// as uTLS has it for a hello made by ID (the configuration is the caller's copy)
 		config.PreferSkipResumptionOnNilExtension = true
 		spec = &parrot
+		if chachaFirst && ofChromeFamily(id) {
+			orderWithoutAESHardware(spec)
+		}
 	}
 	uConn := utls.UClient(conn, config, utls.HelloCustom)
 	err := uConn.ApplyPreset(spec)
