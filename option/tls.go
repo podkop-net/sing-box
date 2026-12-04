@@ -250,6 +250,10 @@ type OutboundECHOptions struct {
 type OutboundUTLSOptions struct {
 	Enabled     bool   `json:"enabled,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty" enum:"chrome_psk,chrome_psk_shuffle,chrome_padding_psk_shuffle,chrome_pq,chrome_pq_psk,chrome,firefox,edge,safari,360,qq,ios,android,random,randomized"`
+	// how the fingerprints chrome and edge order their cipher suites: as the browser on
+	// this CPU (auto; with REALITY as on a CPU with AES hardware), or as on a CPU with or
+	// without AES hardware whatever the CPU and the protocol
+	CipherOrder string `json:"cipher_order,omitempty" enum:"auto,aes_first,chacha20_first"`
 }
 
 type OutboundRealityOptions struct {

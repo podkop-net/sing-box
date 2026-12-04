@@ -29,13 +29,17 @@ import (
 )
 
 type UTLSClientConfig struct {
-	ctx                   context.Context
-	config                *utls.Config
-	serverName            string
-	disableSNI            bool
-	verifyServerName      bool
-	handshakeTimeout      time.Duration
-	id                    utls.ClientHelloID
+	ctx              context.Context
+	config           *utls.Config
+	serverName       string
+	disableSNI       bool
+	verifyServerName bool
+	handshakeTimeout time.Duration
+	id               utls.ClientHelloID
+	// a Chrome-family fingerprint as on a CPU without AES hardware: for a TLS connection of
+	// this client, and for a REALITY one made with it (chachaFirstOf)
+	chachaFirst           bool
+	chachaFirstReality    bool
 	fragment              bool
 	fragmentFallbackDelay time.Duration
 	recordFragment        bool
@@ -102,7 +106,7 @@ func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	uConn, err := newUClient(conn, c.config.Clone(), c.id)
+	uConn, err := newUClient(conn, c.config.Clone(), c.id, c.chachaFirst)
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +126,8 @@ func (c *UTLSClientConfig) Clone() Config {
 		verifyServerName:      c.verifyServerName,
 		handshakeTimeout:      c.handshakeTimeout,
 		id:                    c.id,
+		chachaFirst:           c.chachaFirst,
+		chachaFirstReality:    c.chachaFirstReality,
 		fragment:              c.fragment,
 		fragmentFallbackDelay: c.fragmentFallbackDelay,
 		recordFragment:        c.recordFragment,
@@ -390,6 +396,10 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 	if err != nil {
 		return nil, err
 	}
+	chachaFirst, chachaFirstReality, err := chachaFirstOf(options.UTLS.CipherOrder)
+	if err != nil {
+		return nil, err
+	}
 	var config Config = &UTLSClientConfig{
 		ctx:                   ctx,
 		config:                &tlsConfig,
@@ -399,6 +409,8 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 		verifier:              verifier,
 		handshakeTimeout:      handshakeTimeout,
 		id:                    id,
+		chachaFirst:           chachaFirst,
+		chachaFirstReality:    chachaFirstReality,
 		fragment:              options.Fragment,
 		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
 		recordFragment:        options.RecordFragment,

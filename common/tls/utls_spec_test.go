@@ -35,7 +35,7 @@ func TestNewUClientHelloUnchanged(t *testing.T) {
 			return utls.UClient(conn, config, id)
 		}
 		makeBySpec := func(conn net.Conn, config *utls.Config) *utls.UConn {
-			uConn, err := newUClient(conn, config, id)
+			uConn, err := newUClient(conn, config, id, false)
 			require.NoError(t, err, name)
 			return uConn
 		}
@@ -89,7 +89,7 @@ func TestNewUClientSpecReleased(t *testing.T) {
 			return utls.UClient(nil, config, id)
 		})
 		bySpec := held(name, func(config *utls.Config) *utls.UConn {
-			uConn, err := newUClient(nil, config, id)
+			uConn, err := newUClient(nil, config, id, false)
 			require.NoError(t, err, name)
 			return uConn
 		})

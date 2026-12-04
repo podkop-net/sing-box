@@ -220,7 +220,7 @@ func cipherSuitesLength(t *testing.T, fingerprint string) uint16 {
 	t.Helper()
 	id, err := uTLSClientHelloID(fingerprint)
 	require.NoError(t, err)
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id, false)
 	require.NoError(t, err)
 	require.NoError(t, uConn.BuildHandshakeState())
 	// the handshake header, the version, the random, the session ID with its length

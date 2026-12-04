@@ -859,7 +859,7 @@ func TestUTLSFallbackCache(t *testing.T) {
 // The ClientHello without the X25519MLKEM768 key share: the group is gone from the supported
 // groups and the key shares, X25519 stays, and the ClientHello fits a segment.
 func TestDropMLKEM(t *testing.T) {
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, utls.HelloChrome_Auto)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, utls.HelloChrome_Auto, false)
 	require.NoError(t, err)
 	require.NoError(t, uConn.BuildHandshakeState())
 	groups := func() (shares []utls.CurveID, supported []utls.CurveID) {
