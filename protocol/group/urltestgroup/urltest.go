@@ -57,6 +57,7 @@ type URLTest struct {
 	interruptExternalConnections bool
 	mode                         string
 	loss                         lossOptions
+	udpServers                   []M.Socksaddr
 }
 
 func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
@@ -118,6 +119,10 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
+	outbound.udpServers, err = parseUDPTest(options.UDPTest)
+	if err != nil {
+		return nil, err
+	}
 	if options.DownloadURL == nil && outbound.downloadLink != "" {
 		err = checkDownloadLink("SING_BOX_URLTEST_DOWNLOAD_URL", outbound.downloadLink)
 		if err != nil {
@@ -152,6 +157,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		group.links = s.links
+		group.udpServers = s.udpServers
 		group.mode, group.loss = s.mode, s.loss
 		if s.mode == modeBalance {
 			group.balance.Store(newBalancer())
@@ -338,7 +344,11 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	s.group.fallenBy(ctx, outbound)
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
-		return s.group.newUsePacketConn(outbound, conn, interrupt.IsExternalConnectionFromContext(ctx), release), nil
+		var flow *udpFlow
+		if !urltest.TestFromContext(ctx) {
+			flow = s.group.watchUDP(outbound, destination)
+		}
+		return s.group.newUsePacketConn(outbound, conn, interrupt.IsExternalConnectionFromContext(ctx), release, flow), nil
 	}
 	if release != nil {
 		release()
@@ -417,6 +427,12 @@ type URLTestGroup struct {
 	// the tests of the outbounds while the choice is a fallback because none answers
 	// (urltest_fallen.go)
 	fallen fallenWatch
+	// the DNS servers of the UDP test (none: the UDP of the members is not judged), its time
+	// limit, and when a packet connection was last dialed through the group, since the
+	// epoch (urltest_udp.go)
+	udpServers []M.Socksaddr
+	udpTimeout time.Duration
+	udpUse     atomic.Int64
 	// cancel ends the rounds, the selection and the tests of the group at its close, and
 	// closed tells it was closed: set under access, so that Touch starts no ticker after
 	// (podkop-engine)
@@ -474,6 +490,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		epoch:                        time.Now(),
 		downloadLink:                 downloadLink,
 		downloadTimeout:              downloadTestTimeout,
+		udpTimeout:                   C.TCPTimeout,
 		uses:                         make(map[adapter.Outbound]int),
 		mode:                         modeFastest,
 	}
@@ -706,6 +723,8 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	g.lossRound()
 	// the open connections of the members in use that wait (urltest_stalled.go)
 	g.checkStalled("")
+	// the UDP of the members (urltest_udp.go)
+	g.roundUDP()
 	return result, err
 }
 

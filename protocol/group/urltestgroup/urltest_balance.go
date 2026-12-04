@@ -77,14 +77,24 @@ func newBalancer() *balancer {
 }
 
 // balanceMembers chooses the members of the balance for the network, passing over those of
-// skip.
+// skip, and for UDP those whose UDP does not get through (urltest_udp.go) while another
+// member's does.
 func (g *URLTestGroup) balanceMembers(network string, view lossView, skip map[string]bool) []adapter.Outbound {
+	if network == N.NetworkUDP && len(g.udpServers) > 0 {
+		if members := g.balanceMembersOf(network, view, skip, true); len(members) > 0 {
+			return members
+		}
+	}
+	return g.balanceMembersOf(network, view, skip, false)
+}
+
+func (g *URLTestGroup) balanceMembersOf(network string, view lossView, skip map[string]bool, udpTested bool) []adapter.Outbound {
 	ranked, delays := g.rankedOutbounds(network, view)
 	var members []adapter.Outbound
 	best := -1
 	for i, member := range ranked {
 		tag := group.RealTag(member, network)
-		if skip[tag] {
+		if skip[tag] || udpTested && g.udpDown(tag) {
 			continue
 		}
 		if loss, known := view[tag]; known && loss.excess > g.loss.threshold {
