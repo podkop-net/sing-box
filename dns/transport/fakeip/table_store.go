@@ -431,9 +431,15 @@ func (s *TableStore) Start() error {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil && cacheFile.StoreFakeIP() {
 			table, isTable := cacheFile.(tableStorage)
-			if isTable {
+			// a cache file that could not be opened has told so itself (cachefile.StartError):
+			// the addresses are kept in memory, without a line of this store for every read
+			// and save that file would refuse
+			switch {
+			case adapter.CacheFileUnopened(cacheFile):
+				s.logger.Warn("fakeip: the cache file is not open, addresses are not saved")
+			case isTable:
 				storage = table
-			} else {
+			default:
 				s.logger.Warn("fakeip: the cache file cannot keep the address table, addresses are not saved")
 			}
 		}
