@@ -49,12 +49,18 @@ type memberState struct {
 	// (urltest_dead.go); under deadAccess
 	deadRounds int
 	deadUntil  time.Time
-	// the failure after which its silent connections were closed (closeSilent)
+	// the failure after which its silent connections were closed (closeSilent), and the failed
+	// UDP test after which its silent UDP connections were (closeUDPDown)
 	silentClosed stamp
+	udpClosed    stamp
 	// the loss probe before a switch to it (urltest_loss.go): since when one runs, and when
 	// the last one began
 	switchProbe  stamp
 	switchProbed stamp
+	// its UDP (urltest_udp.go): the flows through it and its UDP tests, with a lock of
+	// their own; the tests of a suspicion of its UDP, under confirmAccess
+	udp        udpWatch
+	udpConfirm memberConfirm
 }
 
 // state returns the record of the member with the real tag.

@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -198,23 +200,74 @@ func (c *useConn) Upstream() any {
 	return c.Conn
 }
 
-// usePacketConn is useConn of a packet connection, as interrupt.PacketConn.
+// usePacketConn is useConn of a packet connection, as interrupt.PacketConn. With a flow
+// (urltest_udp.go) it tells the first packet written and the first one read: the copy loop
+// reads and writes below it and reports through the counters, and a caller that reads and
+// writes the connection itself is seen by the methods.
 type usePacketConn struct {
 	N.NetPacketConn
 	done func()
 	once sync.Once
+	flow *udpFlow
 }
 
-func (g *URLTestGroup) newUsePacketConn(member adapter.Outbound, conn net.PacketConn, isExternal bool, balanced func()) net.PacketConn {
+func (g *URLTestGroup) newUsePacketConn(member adapter.Outbound, conn net.PacketConn, isExternal bool, balanced func(), flow *udpFlow) net.PacketConn {
 	remove := g.interruptGroup.Add(conn, isExternal)
 	release := g.use(member)
-	return &usePacketConn{NetPacketConn: bufio.NewPacketConn(conn), done: func() {
+	return &usePacketConn{NetPacketConn: bufio.NewPacketConn(conn), flow: flow, done: func() {
 		remove()
 		release()
 		if balanced != nil {
 			balanced()
 		}
+		if flow != nil {
+			flow.closed()
+		}
 	}}
+}
+
+func (c *usePacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	destination, err := c.NetPacketConn.ReadPacket(buffer)
+	if err == nil && c.flow != nil {
+		c.flow.read()
+	}
+	return destination, err
+}
+
+func (c *usePacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if c.flow != nil {
+		c.flow.wrote()
+	}
+	return c.NetPacketConn.WritePacket(buffer, destination)
+}
+
+func (c *usePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.NetPacketConn.ReadFrom(p)
+	if err == nil && c.flow != nil {
+		c.flow.read()
+	}
+	return n, addr, err
+}
+
+func (c *usePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.flow != nil {
+		c.flow.wrote()
+	}
+	return c.NetPacketConn.WriteTo(p, addr)
+}
+
+func (c *usePacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc) {
+	if c.flow == nil {
+		return c.NetPacketConn, nil
+	}
+	return c.NetPacketConn, []N.CountFunc{func(int64) { c.flow.read() }}
+}
+
+func (c *usePacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
+	if c.flow == nil {
+		return c.NetPacketConn, nil
+	}
+	return c.NetPacketConn, []N.CountFunc{func(int64) { c.flow.wrote() }}
 }
 
 func (c *usePacketConn) Close() error {
@@ -223,11 +276,11 @@ func (c *usePacketConn) Close() error {
 }
 
 func (c *usePacketConn) ReaderReplaceable() bool {
-	return true
+	return c.flow == nil
 }
 
 func (c *usePacketConn) WriterReplaceable() bool {
-	return true
+	return c.flow == nil
 }
 
 func (c *usePacketConn) Upstream() any {

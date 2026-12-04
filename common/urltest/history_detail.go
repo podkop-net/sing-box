@@ -11,10 +11,11 @@ import (
 // measured (its delay is their median, over keeps[tag] rounds); whether its last URL test with a
 // URL answered, per URL (a server may not reach one operator for good, as its hoster blocks it,
 // and a URL that answered through it last time is the one to try once more after the URL of a
-// round did not); its loss probes.
+// round did not); its loss probes; what its last UDP test found.
 type historyDetail struct {
 	failures  map[string]time.Time
 	downloads map[string]DownloadResult
+	udp       map[string]UDPResult
 	samples   map[string][]Sample
 	keeps     map[string]int
 	links     map[string]map[string]bool
@@ -25,6 +26,7 @@ func newHistoryDetail() historyDetail {
 	return historyDetail{
 		failures:  make(map[string]time.Time),
 		downloads: make(map[string]DownloadResult),
+		udp:       make(map[string]UDPResult),
 		samples:   make(map[string][]Sample),
 		keeps:     make(map[string]int),
 		links:     make(map[string]map[string]bool),
@@ -37,6 +39,7 @@ func newHistoryDetail() historyDetail {
 func (d *historyDetail) forget(tag string) {
 	delete(d.failures, tag)
 	delete(d.downloads, tag)
+	delete(d.udp, tag)
 	delete(d.samples, tag)
 	delete(d.keeps, tag)
 	delete(d.links, tag)
@@ -113,9 +116,11 @@ func (s *HistoryStorage) URLTestLinkAnswered(tag string, link string) (answered 
 func (s *HistoryStorage) StoreURLTestFailure(tag string, at time.Time) {
 	s.access.Lock()
 	delete(s.delayHistory, tag)
-	// what it measured before it went down says nothing of it when it comes back
+	// what it measured before it went down says nothing of it when it comes back, nor does
+	// what was found of its UDP
 	delete(s.detail.samples, tag)
 	delete(s.detail.keeps, tag)
+	delete(s.detail.udp, tag)
 	s.detail.failures[tag] = at
 	s.notifyUpdated()
 	s.access.Unlock()
@@ -192,6 +197,33 @@ func (s *HistoryStorage) LoadURLTestFailure(tag string) (at time.Time, loaded bo
 	s.access.RLock()
 	defer s.access.RUnlock()
 	at, loaded = s.detail.failures[tag]
+	return
+}
+
+// UDPResult is what the last UDP test of a tag found (podkop-engine): whether packets sent
+// through it came back.
+type UDPResult struct {
+	At     time.Time
+	Passed bool
+}
+
+// StoreUDPResult keeps what a UDP test of a tag found (podkop-engine).
+func (s *HistoryStorage) StoreUDPResult(tag string, result UDPResult) {
+	s.access.Lock()
+	s.detail.udp[tag] = result
+	s.notifyUpdated()
+	s.access.Unlock()
+}
+
+// LoadUDPResult returns what the last UDP test of a tag found, when one was made since its
+// URL test last failed (podkop-engine).
+func (s *HistoryStorage) LoadUDPResult(tag string) (result UDPResult, loaded bool) {
+	if s == nil {
+		return
+	}
+	s.access.RLock()
+	defer s.access.RUnlock()
+	result, loaded = s.detail.udp[tag]
 	return
 }
 
