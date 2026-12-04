@@ -55,6 +55,10 @@ type memberState struct {
 	// the last one began
 	switchProbe  stamp
 	switchProbed stamp
+	// its UDP (urltest_udp.go): the flows through it and its UDP tests, with a lock of
+	// their own; the tests of a suspicion of its UDP, under confirmAccess
+	udp        udpWatch
+	udpConfirm memberConfirm
 }
 
 // state returns the record of the member with the real tag.

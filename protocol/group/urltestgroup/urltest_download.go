@@ -270,8 +270,16 @@ func (g *URLTestGroup) selectionMayWait() bool {
 	return g.downloadLink != ""
 }
 
-// selectUDP chooses the UDP member as Select does, passing over the members frozen for TCP.
+// selectUDP chooses the UDP member as Select does, passing over the members frozen for TCP
+// and, with a UDP test, the outbounds whose UDP does not get through (urltest_udp.go). When
+// that leaves no outbound, UDP goes as it did without the test: a fallback is for a group
+// none of whose outbounds answers, not for one whose outbounds carry TCP.
 func (g *URLTestGroup) selectUDP() (adapter.Outbound, bool) {
+	if len(g.udpServers) > 0 {
+		if candidate, exists := g.selectAmong(N.NetworkUDP, g.skipUDPDown(g.skipFrozen())); exists && !g.isFallback(candidate) {
+			return candidate, true
+		}
+	}
 	if candidate, exists := g.selectAmong(N.NetworkUDP, g.skipFrozen()); exists {
 		return candidate, true
 	}
