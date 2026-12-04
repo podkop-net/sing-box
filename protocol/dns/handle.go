@@ -49,6 +49,7 @@ func NewDNSConnection(ctx context.Context, router adapter.DNSRouter, conn net.Co
 		_, tcpKeepalive := dns.StripTCPKeepalive(&message)
 		metadataInQuery := metadata
 		router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
+			response, err = dns.FailureResponse(&message, response, err)
 			if err != nil {
 				conn.Close()
 				return
@@ -143,6 +144,7 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 			}
 			metadataInQuery := metadata
 			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
+				response, err = dns.FailureResponse(&message, response, err)
 				if err != nil {
 					cancel(err)
 					return
@@ -216,6 +218,7 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 			}
 			metadataInQuery := metadata
 			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
+				response, err = dns.FailureResponse(&message, response, err)
 				if err != nil {
 					cancel(err)
 					return

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -308,4 +309,41 @@ func TestDNSNatHandlerGetsThePacketsOfNewSessions(t *testing.T) {
 		service.Purge()
 	}
 	require.Zero(t, strange.Load(), "packets handed over with another address")
+}
+
+// failingDNSRouter fails every query with err.
+type failingDNSRouter struct {
+	adapter.DNSRouter
+	err error
+}
+
+func (r failingDNSRouter) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, callback func(response *mDNS.Msg, err error)) {
+	callback(nil, r.err)
+}
+
+// A query whose exchange failed is answered SERVFAIL: its asker (dnsmasq) is not left to
+// wait for its own timeout. A query that a rule dropped gets nothing.
+func TestDNSNatAnswersAFailedExchange(t *testing.T) {
+	router, _ := newLoggedRouter(t)
+	router.dns = failingDNSRouter{err: context.DeadlineExceeded}
+	conn := newQueuedNatConn()
+	handler := &dnsNatHandler{router: router, ctx: context.Background(), conn: conn}
+	handler.NewPacketEx(natPacket(dnsQuery(t, "failed.example.")).Buffer, natDestination)
+	select {
+	case answer := <-conn.answers:
+		require.True(t, answer.message.Response)
+		require.Equal(t, mDNS.RcodeServerFailure, answer.message.Rcode)
+		require.Equal(t, "failed.example.", answer.message.Question[0].Name)
+		require.Equal(t, natDestination, answer.destination)
+	case <-time.After(3 * time.Second):
+		t.Fatal("a failed exchange was not answered")
+	}
+
+	router.dns = failingDNSRouter{err: R.ErrDrop}
+	handler.NewPacketEx(natPacket(dnsQuery(t, "dropped.example.")).Buffer, natDestination)
+	select {
+	case answer := <-conn.answers:
+		t.Fatal("a dropped query was answered: ", answer.message)
+	case <-time.After(200 * time.Millisecond):
+	}
 }
