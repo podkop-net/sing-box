@@ -73,18 +73,46 @@ var (
 )
 
 // utlsFallbackCandidate is a ClientHello the fallback may send: a fingerprint, with or
-// without its X25519MLKEM768 key share.
+// without its X25519MLKEM768 key share. chachaFirst: a REALITY hello of the Chrome family
+// with ChaCha20-Poly1305 first (chachaFirstOf); without it a REALITY hello keeps the order of
+// uTLS, AES-GCM first, as every REALITY hello did up to podkop-engine r33 under auto. The
+// order of a TLS hello is the client's, whatever the candidate.
 type utlsFallbackCandidate struct {
-	name    string
-	id      utls.ClientHelloID
-	noMLKEM bool
+	name        string
+	id          utls.ClientHelloID
+	noMLKEM     bool
+	chachaFirst bool
 }
 
+// String names the candidate in the lines of the fallback and in the cache file, which keeps
+// the choice for a server by this name. A name without the order is the hello it named up to
+// podkop-engine r33, AES-GCM first under REALITY: a choice r33 kept goes on meaning the hello
+// it meant. "chrome without X25519MLKEM768" from r33 is what a server of Xray-core v25.4.30 or
+// older took; loaded as the ChaCha20-first hello of the same name it was refused, three
+// handshakes before the fallback came back to the hello of r33.
 func (c utlsFallbackCandidate) String() string {
-	if c.noMLKEM {
-		return c.name + " without X25519MLKEM768"
+	name := c.fingerprint()
+	if c.chachaFirst {
+		name += " (ChaCha20-Poly1305 first)"
 	}
-	return c.name
+	return name
+}
+
+// fingerprint names the candidate without its order: what the block detector is told of the
+// hello in use. The detector of podkop takes a name other than the configured fingerprint, with
+// or without its key share, for a fingerprint the fallback went on to; the order of the cipher
+// suites makes no other fingerprint of it.
+func (c utlsFallbackCandidate) fingerprint() string {
+	name := c.name
+	if c.noMLKEM {
+		name += " without X25519MLKEM768"
+	}
+	return name
+}
+
+// classic tells a candidate whose ClientHello carries no X25519MLKEM768 key share.
+func (c utlsFallbackCandidate) classic() bool {
+	return c.noMLKEM || utlsClassicFingerprint(c.name)
 }
 
 // utlsClassicFingerprint tells a fingerprint whose ClientHello carries no X25519MLKEM768
@@ -197,8 +225,9 @@ type utlsFallback struct {
 	// what the block detector reads of the server (podkop-engine)
 	outcome detectOutcomeWriter
 	// The first candidate was refused as a stranger's, and neither has it completed a handshake
-	// since nor has the list ended. A wrong key does this as well: only a later candidate that
-	// completes tells the server is one since Xray-core v26.9.8.
+	// since, nor has a candidate with the key share failed its verification, nor has the list
+	// ended. A wrong key does this as well: only a later candidate that completes tells the
+	// server is one since Xray-core v26.9.8.
 	sawRefused bool
 }
 
@@ -223,7 +252,35 @@ func utlsFallbackEnabled(ctx context.Context) bool {
 //     server takes but a REALITY server since Xray-core v26.9.8;
 //  2. firefox with the key share, which such a server takes and that DPI lets through;
 //  3. the configured fingerprint as it is.
-func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configured string, configuredID utls.ClientHelloID, reality bool, spoof bool) *utlsFallback {
+//
+// chachaFirstReality: a REALITY hello of the Chrome family the fallback sends puts
+// ChaCha20-Poly1305 first (a CPU without AES hardware, chachaFirstOf). Firefox puts AES-GCM
+// first on every CPU, so a REALITY server since Xray-core v26.9.8 would take firefox and the
+// connection would go on with AES-GCM in software. The candidates are then:
+//
+//  1. the configured fingerprint without its key share, ChaCha20-Poly1305 first: what a server
+//     of Xray-core v25.5.16 to v26.9.7 takes;
+//  2. the configured fingerprint as it is, ChaCha20-Poly1305 first: the hello the browser sends
+//     on such a CPU, which a server since v26.9.8 takes;
+//  3. firefox with the key share, for a path where the DPI freezes chrome with the key share
+//     under bursts of connections;
+//  4. the configured fingerprint without its key share, AES-GCM first (the first candidate on
+//     a CPU with AES hardware): a server of Xray-core v25.4.30 or older refuses a connection
+//     whose target took ChaCha20-Poly1305, and with a target that takes X25519MLKEM768 it
+//     refuses firefox too (the REALITY stand of the engine, lab/rperf/cc, 2026-12-20).
+//
+// A configured fingerprint of the Chrome family without the key share (edge, Edge 85) has no
+// hello with it of its own; its candidates are then:
+//
+//  1. the configured fingerprint, ChaCha20-Poly1305 first (Xray-core v25.5.16 to v26.9.7);
+//  2. the configured fingerprint, AES-GCM first, as up to podkop-engine r33: what a server of
+//     Xray-core v25.4.30 or older takes. It comes before firefox: the servers given with
+//     fp=edge are such servers as a rule (the three of the provider links of 2026-12-17 refused
+//     any hello with the key share), and with a target that takes X25519MLKEM768 they refuse
+//     firefox too; with ChaCha20-Poly1305 first and then firefox alone such a server took none
+//     (lab/rperf/cc, 2026-12-21);
+//  3. firefox with the key share (since Xray-core v26.9.8).
+func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configured string, configuredID utls.ClientHelloID, reality bool, spoof bool, chachaFirstReality bool) *utlsFallback {
 	if !utlsFallbackEnabled(ctx) {
 		return nil
 	}
@@ -233,15 +290,34 @@ func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configure
 	if configured == "" {
 		configured = "chrome"
 	}
-	asConfigured := utlsFallbackCandidate{name: configured, id: configuredID}
-	candidates := []utlsFallbackCandidate{asConfigured}
-	if !utlsClassicFingerprint(configured) {
-		candidates[0].noMLKEM = true
+	chachaFirst := reality && chachaFirstReality && ofChromeFamily(configuredID)
+	classic := utlsClassicFingerprint(configured)
+	asConfigured := utlsFallbackCandidate{name: configured, id: configuredID, chachaFirst: chachaFirst}
+	// the hello of r33 under REALITY, AES-GCM first
+	aesFirst := asConfigured
+	aesFirst.chachaFirst = false
+	var candidates []utlsFallbackCandidate
+	switch {
+	case classic && chachaFirst:
+		candidates = []utlsFallbackCandidate{asConfigured, aesFirst}
+	case classic:
+		candidates = []utlsFallbackCandidate{asConfigured}
+	default:
+		withoutKeyShare := asConfigured
+		withoutKeyShare.noMLKEM = true
+		candidates = []utlsFallbackCandidate{withoutKeyShare}
+		if chachaFirst {
+			candidates = append(candidates, asConfigured)
+		}
 	}
 	// the same ClientHello is not tried twice: random may have taken firefox
 	id, err := uTLSClientHelloID(utlsFallbackWithKeyShare)
 	if err == nil && id != configuredID {
 		candidates = append(candidates, utlsFallbackCandidate{name: utlsFallbackWithKeyShare, id: id})
+	}
+	if chachaFirst && !classic {
+		aesFirst.noMLKEM = true
+		candidates = append(candidates, aesFirst)
 	}
 	configuredIndex := -1
 	for index, candidate := range candidates {
@@ -588,10 +664,15 @@ func (d *utlsFallbackDial) recordAnswered(path *utlsFallbackPath, now time.Time)
 	if current {
 		path.reported = d.position
 	}
-	name := f.candidates[d.position].String()
+	candidate := f.candidates[d.position]
+	name := candidate.fingerprint()
 	f.outcome.answered(now, func(flags byte, fingerprint string) (byte, string) {
 		switch {
-		case d.position == 0:
+		case d.position == 0 || candidate.classic():
+			// A ClientHello without the key share completed: the server is none since
+			// Xray-core v26.9.8, whatever refused the first candidate. A server of v25.4.30 or
+			// older refuses a hello with ChaCha20-Poly1305 first and takes the same one with
+			// AES-GCM first.
 			flags = 0
 		case f.sawRefused:
 			flags = adapter.DetectRefused
@@ -710,6 +791,14 @@ func (d *utlsFallbackDial) failed(ctx context.Context, destination M.Socksaddr, 
 	if refused && d.position == 0 {
 		f.sawRefused = true
 	}
+	if !refused && !f.candidates[d.position].classic() && realityVerificationError(err) {
+		// A hello with the key share was not taken for ours, which a server since Xray-core
+		// v26.9.8 does: what refused the first candidate was something else, a server of
+		// v25.4.30 or older and ChaCha20-Poly1305 first. With a target without X25519MLKEM768
+		// such a server took firefox next (lab/rperf/cc, 2026-12-21), which would otherwise
+		// tell the block detector the server is a new one.
+		f.sawRefused = false
+	}
 	if d.recheck && ctx.Err() == nil {
 		// what the first candidate met, the choice is kept: the dial goes on with it
 		d.rechecked(path, now, false)
@@ -739,7 +828,8 @@ func (d *utlsFallbackDial) failed(ctx context.Context, destination M.Socksaddr, 
 	if path.last == d.position {
 		path.last = -1
 	}
-	last := f.candidates[d.position].String()
+	candidate := f.candidates[d.position]
+	last := candidate.String()
 	f.advance(path)
 	path.refused++
 	if path.failed >= len(f.candidates) {
@@ -748,7 +838,10 @@ func (d *utlsFallbackDial) failed(ctx context.Context, destination M.Socksaddr, 
 	}
 	next := f.candidates[path.position].String()
 	why := F.ToString("failed with ", last, " (", err, ")")
-	if refused {
+	switch {
+	case refused && candidate.chachaFirst:
+		why = F.ToString("refused ", last, ", as a REALITY server since Xray-core v26.9.8 does without the X25519MLKEM768 key share, or one of v25.4.30 or older with ChaCha20-Poly1305 first")
+	case refused:
 		why = F.ToString("refused ", last, ", as a REALITY server since Xray-core v26.9.8 does")
 	}
 	// after a handshake that waited out its whole time the dial is not made longer still
@@ -789,15 +882,19 @@ func (e *RealityClientConfig) fingerprintDial() fingerprintDial {
 			uClient := *e.uClient
 			uClient.id = candidate.id
 			uClient.noMLKEM = candidate.noMLKEM
+			// the order is the candidate's: the configuration has the one of a dial the
+			// fallback does not follow (newUTLSClient)
+			uClient.chachaFirstReality = candidate.chachaFirst
 			attempt := *e
 			attempt.uClient = &uClient
 			// A ClientHello without the key share REALITY servers ask for since Xray-core
 			// v26.9.8 is tried as any other: an older server takes it, and what a newer one
 			// answers names it and moves the fallback on.
-			classic := candidate.noMLKEM || utlsClassicFingerprint(candidate.name)
+			classic := candidate.classic()
 			attempt.classicFingerprint = ""
 			if classic {
-				attempt.classicFingerprint = candidate.String()
+				// the note of a failed verification is about the key share, not the order
+				attempt.classicFingerprint = candidate.fingerprint()
 			}
 			attempt.classicFallback = classic
 			return &attempt
