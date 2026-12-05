@@ -223,7 +223,8 @@ func newLeg(ctx context.Context, legDialer N.Dialer, serverAddr M.Socksaddr, con
 		}
 		tlsDialer := tls.NewDialer(legDialer, tlsConfig)
 		newConnection = func() pooledConnection {
-			return newHTTP2Connection(tlsDialer, serverAddr, keepAlivePeriod)
+			// the window by the memory the system can still give now (window.go)
+			return newHTTP2Connection(tlsDialer, serverAddr, keepAlivePeriod, streamWindow())
 		}
 		pool := newPool(ctx, config.xmux, newConnection)
 		pool.watched = keepAlivePeriod > 0

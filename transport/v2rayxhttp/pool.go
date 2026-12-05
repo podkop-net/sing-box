@@ -500,20 +500,39 @@ type http2Connection struct {
 	tracker   connTracker
 }
 
-func newHTTP2Connection(tlsDialer tls.Dialer, serverAddr M.Socksaddr, keepAlivePeriod time.Duration) *http2Connection {
+// streamWindow is the receive window of a stream (window.go); 0 leaves the library's.
+func newHTTP2Connection(tlsDialer tls.Dialer, serverAddr M.Socksaddr, keepAlivePeriod time.Duration, streamWindow int) *http2Connection {
 	connection := &http2Connection{}
-	connection.transport = &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			conn, err := tlsDialer.DialTLSContext(ctx, serverAddr)
-			if err != nil {
-				return nil, err
-			}
-			return connection.tracker.track(&frameSizeCapConn{Conn: conn}, nil)
-		},
-		ReadIdleTimeout: keepAlivePeriod,
-		IdleConnTimeout: connectionIdleTimeout,
+	connection.transport = newHTTP2Transport(streamWindow)
+	connection.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		conn, err := tlsDialer.DialTLSContext(ctx, serverAddr)
+		if err != nil {
+			return nil, err
+		}
+		return connection.tracker.track(&frameSizeCapConn{Conn: conn}, nil)
 	}
+	connection.transport.ReadIdleTimeout = keepAlivePeriod
+	connection.transport.IdleConnTimeout = connectionIdleTimeout
 	return connection
+}
+
+// newHTTP2Transport is an HTTP/2 client with the receive window of a stream set. The
+// library takes the window only from the net/http transport it was configured on
+// (http.HTTP2Config), so one is made for it and let go, as common/httpclient does.
+func newHTTP2Transport(streamWindow int) *http2.Transport {
+	if streamWindow <= 0 {
+		return &http2.Transport{}
+	}
+	transport, err := http2.ConfigureTransports(&http.Transport{
+		HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: streamWindow},
+	})
+	if err != nil {
+		// a new net/http transport has no protocol registered yet: it cannot fail
+		return &http2.Transport{}
+	}
+	// the pool it got belongs to that transport; with none it dials by DialTLSContext
+	transport.ConnPool = nil
+	return transport
 }
 
 func (c *http2Connection) roundTrip(request *http.Request) (*http.Response, error) {
