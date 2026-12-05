@@ -38,23 +38,34 @@ type ConnectionManager struct {
 	urlTestHistory *urltest.HistoryStorage
 	access         sync.Mutex
 	connections    list.List[io.Closer]
+	// the connections relayed, closed when the system runs short of memory (podkop-engine,
+	// conn_guard.go)
+	guard *connGuard
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
 	return &ConnectionManager{
 		logger:         logger,
 		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
+		guard:          newConnGuard(logger),
 	}
 }
 
 func (m *ConnectionManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateInitialize {
-		return nil
+	switch stage {
+	case adapter.StartStateInitialize:
+		scope.Add(func() error {
+			m.CloseAll()
+			return nil
+		})
+	case adapter.StartStateStart:
+		if stop := startGuard(m.guard); stop != nil {
+			scope.Add(func() error {
+				stop()
+				return nil
+			})
+		}
 	}
-	scope.Add(func() error {
-		m.CloseAll()
-		return nil
-	})
 	return nil
 }
 
@@ -153,6 +164,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		}
 		remoteConn = spoofConn
 	}
+	conn, onClose = m.guard.track(conn, remoteConn, onClose)
 	var done atomic.Bool
 	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
 		return
@@ -265,6 +277,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
 		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
 	}
+	conn, onClose = m.guard.trackPacket(conn, remotePacketConn, onClose)
 	var udpTimeout time.Duration
 	if metadata.UDPTimeout > 0 {
 		udpTimeout = metadata.UDPTimeout
