@@ -1,7 +1,6 @@
 package v2raygrpclite
 
 import (
-	std_bufio "bufio"
 	"context"
 	"encoding/binary"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/varbin"
@@ -25,8 +25,11 @@ import (
 var _ net.Conn = (*GunConn)(nil)
 
 type GunConn struct {
-	rawReader     io.Reader
-	reader        *std_bufio.Reader
+	rawReader io.Reader
+	// what was read of the stream and is not delivered yet, and the error the stream ended
+	// with (podkop-engine, see read)
+	buffered      *buf.Buffer
+	readErr       error
 	writer        io.Writer
 	flusher       http.Flusher
 	create        chan struct{}
@@ -41,7 +44,6 @@ type GunConn struct {
 func newGunConn(reader io.Reader, writer io.Writer, flusher http.Flusher) *GunConn {
 	return &GunConn{
 		rawReader: reader,
-		reader:    std_bufio.NewReader(reader),
 		writer:    writer,
 		flusher:   flusher,
 	}
@@ -63,7 +65,6 @@ func (c *GunConn) setup(reader io.Reader, err error) {
 	} else {
 		if reader != nil {
 			c.rawReader = reader
-			c.reader = std_bufio.NewReader(reader)
 		}
 		c.err = err
 		if err != nil && c.cancel != nil {
@@ -84,6 +85,79 @@ func (c *GunConn) Read(b []byte) (n int, err error) {
 	return n, baderror.WrapH2(err)
 }
 
+// The messages of a stream are read through a buffer of this side (podkop-engine).
+//
+// A read used to deliver one message, in two steps: what a 4 KiB buffer had taken of it
+// with its header, then the rest. An Xray server sends messages of 8 KiB, so a download
+// went to the device in pieces of 4 KiB, a write for each: 8.9-10.3 s of CPU a GB on an
+// OpenWrt VM, where XHTTP on the same HTTP/2 client took 6.0-6.8 s (lab/runs/
+// 2026-12-05-r31-wider, m4).
+//
+// Now a read delivers what the stream has, across the messages, as much as its buffer takes:
+// 3.0-3.2 s a GB there. What is read ahead is kept in a buffer of the pool that is given
+// back as soon as it is empty: 32 KiB while a download runs, and the few bytes of a header
+// while the connection waits (waitData), where the buffer of before stayed, 4 KiB, with
+// every connection.
+const (
+	// gunHeaderMost is the longest header of a message: the 5 bytes of gRPC, the tag of the
+	// field and its length
+	gunHeaderMost = 5 + 1 + binary.MaxVarintLen64
+	gunReadBuffer = buf.BufferSize
+)
+
+// gunHeader reads the header a message begins with: the length of its data and of the header
+// itself; whole is false while the header is not all there.
+func gunHeader(b []byte) (dataLen uint64, headerLen int, whole bool, err error) {
+	if len(b) < 7 {
+		return 0, 0, false, nil
+	}
+	dataLen, n := binary.Uvarint(b[6:])
+	switch {
+	case n > 0:
+		return dataLen, 6 + n, true, nil
+	case n < 0 || len(b) >= gunHeaderMost:
+		return 0, 0, false, E.New("gun: malformed message header")
+	default:
+		return 0, 0, false, nil
+	}
+}
+
+// fill reads the stream once into the buffer of what was read ahead, a new one of size when
+// there is none. It returns an error only when nothing came with it; an error that came with
+// bytes is kept for the read after them.
+func (c *GunConn) fill(size int) error {
+	if c.readErr != nil {
+		return c.readErr
+	}
+	switch {
+	case c.buffered == nil:
+		c.buffered = buf.NewSize(size)
+	case c.buffered.FreeLen() == 0:
+		// the start of a header at the very end of the buffer: it moves to a new one
+		rest := buf.NewSize(max(size, c.buffered.Len()+gunHeaderMost))
+		common.Must1(rest.Write(c.buffered.Bytes()))
+		c.buffered.Release()
+		c.buffered = rest
+	}
+	n, err := c.buffered.ReadOnceFrom(c.rawReader)
+	if err != nil {
+		c.readErr = err
+	}
+	if n == 0 {
+		c.release()
+		return err
+	}
+	return nil
+}
+
+// release gives the buffer back when all of it was delivered.
+func (c *GunConn) release() {
+	if c.buffered != nil && c.buffered.IsEmpty() {
+		c.buffered.Release()
+		c.buffered = nil
+	}
+}
+
 func (c *GunConn) read(b []byte) (n int, err error) {
 	if c.create != nil {
 		<-c.create
@@ -91,45 +165,73 @@ func (c *GunConn) read(b []byte) (n int, err error) {
 			return 0, c.err
 		}
 	}
-
-	if c.readRemaining > 0 {
-		if uint64(len(b)) > c.readRemaining {
-			b = b[:c.readRemaining]
+	for n < len(b) {
+		if c.readRemaining == 0 {
+			// the header of the next message
+			var header []byte
+			if c.buffered != nil {
+				header = c.buffered.Bytes()
+			}
+			dataLen, headerLen, whole, headerErr := gunHeader(header)
+			if headerErr != nil {
+				return n, headerErr
+			}
+			if !whole {
+				// what is in hand is delivered before a message that has not come yet
+				if n > 0 {
+					return n, nil
+				}
+				err = c.fill(gunHeaderMost)
+				if err != nil {
+					return 0, err
+				}
+				continue
+			}
+			c.buffered.Advance(headerLen)
+			c.release()
+			c.readRemaining = dataLen
+			continue
 		}
-		n, err = c.reader.Read(b)
-		c.readRemaining -= uint64(n)
-		return
+		if c.buffered != nil {
+			taken := copy(b[n:], c.buffered.To(int(min(uint64(c.buffered.Len()), c.readRemaining))))
+			c.buffered.Advance(taken)
+			c.release()
+			n += taken
+			c.readRemaining -= uint64(taken)
+			continue
+		}
+		// Inside a message, nothing read ahead: its next bytes are on their way, the server
+		// wrote the message whole. One that fills the buffer of the caller goes straight
+		// into it; a shorter one is read with what follows it.
+		if room := b[n:]; c.readRemaining >= uint64(len(room)) {
+			if c.readErr != nil {
+				return n, c.readErr
+			}
+			var read int
+			read, err = c.rawReader.Read(room)
+			if err != nil {
+				c.readErr = err
+			}
+			n += read
+			c.readRemaining -= uint64(read)
+			return n, err
+		}
+		err = c.fill(gunReadBuffer)
+		if err != nil {
+			return n, err
+		}
 	}
-
-	_, err = c.reader.Discard(6)
-	if err != nil {
-		return
-	}
-
-	dataLen, err := binary.ReadUvarint(c.reader)
-	if err != nil {
-		return
-	}
-
-	c.readRemaining = dataLen
-	if uint64(len(b)) > dataLen {
-		b = b[:dataLen]
-	}
-
-	n, err = c.reader.Read(b)
-	c.readRemaining -= uint64(n)
-	return
+	return n, nil
 }
 
-// CreateReadWaiter lets the copy loop wait for the next bytes in the frame reader's own
-// buffer before it takes a buffer (podkop-engine, see common/readwait).
+// CreateReadWaiter lets the copy loop wait for the next bytes of the stream before it takes
+// a buffer (podkop-engine, see common/readwait).
 func (c *GunConn) CreateReadWaiter() (N.ReadWaiter, bool) {
 	return readwait.NewPeekWaiter(c, c.waitData), true
 }
 
-// waitData waits at the start of a message only: Peek fills the reader's 4 KiB buffer,
-// and a read then gets no more than that, while inside a message a read with the copy
-// loop's buffer goes past the empty reader buffer to the body directly.
+// waitData waits for the header of the next message, in a buffer of its size: inside a
+// message, or with a header read ahead, the read has something to go on with.
 func (c *GunConn) waitData() error {
 	if c.create != nil {
 		<-c.create
@@ -140,8 +242,12 @@ func (c *GunConn) waitData() error {
 	if c.readRemaining > 0 {
 		return nil
 	}
-	_, err := c.reader.Peek(1)
-	return err
+	if c.buffered != nil {
+		if _, _, whole, _ := gunHeader(c.buffered.Bytes()); whole {
+			return nil
+		}
+	}
+	return c.fill(gunHeaderMost)
 }
 
 func (c *GunConn) Write(b []byte) (n int, err error) {
