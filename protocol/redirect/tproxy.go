@@ -37,14 +37,18 @@ type TProxy struct {
 	logger   log.ContextLogger
 	listener *listener.Listener
 	udpNat   *tun.UDPNat
+	// the sockets UDP is written back through from other far ends than a session's first
+	// (podkop-engine, tproxy_writeback.go)
+	writeBack *writeBackCache
 }
 
 func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TProxyInboundOptions) (adapter.Inbound, error) {
 	tproxy := &TProxy{
-		Adapter: inbound.NewAdapter(C.TypeTProxy, tag),
-		ctx:     ctx,
-		router:  router,
-		logger:  logger,
+		Adapter:   inbound.NewAdapter(C.TypeTProxy, tag),
+		ctx:       ctx,
+		router:    router,
+		logger:    logger,
+		writeBack: newWriteBackCache(writeBackMost),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -131,6 +135,7 @@ func (t *TProxy) preparePacketConnection(source M.Socksaddr, destination M.Socks
 		listener:    t.listener,
 		source:      source.AddrPort(),
 		destination: destination,
+		writeBack:   t.writeBack,
 	}
 	return true, ctx, writer, func(it error) {
 		writer.close()
@@ -146,17 +151,20 @@ type tproxyPacketWriter struct {
 	conn        *net.UDPConn
 	batchWriter N.PacketBatchWriter
 	closed      bool
+	writeBack   *writeBackCache
 }
 
 func (w *tproxyPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
 	if destination != w.destination {
-		conn, err := w.listenPacket(destination)
+		// the socket of this far end is kept (podkop-engine, tproxy_writeback.go)
+		socket, err := w.writeBack.take(w, destination)
 		if err != nil {
 			return err
 		}
-		defer conn.Close()
-		return common.Error(conn.WriteToUDPAddrPort(buffer.Bytes(), w.source))
+		_, err = socket.conn.WriteToUDPAddrPort(buffer.Bytes(), w.source)
+		w.writeBack.release(socket, err != nil)
+		return err
 	}
 	conn, err := w.cachedConn()
 	if err != nil {
@@ -266,7 +274,14 @@ func (w *tproxyPacketWriter) listenPacket(destination M.Socksaddr) (*net.UDPConn
 
 func (w *tproxyPacketWriter) close() {
 	w.access.Lock()
-	defer w.access.Unlock()
 	w.closed = true
 	common.Close(common.PtrOrNil(w.conn))
+	w.access.Unlock()
+	w.writeBack.drop(w)
+}
+
+func (w *tproxyPacketWriter) isClosed() bool {
+	w.access.Lock()
+	defer w.access.Unlock()
+	return w.closed
 }
