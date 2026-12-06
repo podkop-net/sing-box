@@ -17,7 +17,7 @@ func TestHistoryStorageUpdate(t *testing.T) {
 	at := time.Unix(100, 0)
 	storage.StoreURLTestFailure("passed", at)
 	storage.StoreURLTestHistory("deleted", &adapter.URLTestHistory{Time: at, Delay: 10})
-	storage.StoreURLTestSample("deleted", 1, 3, 10)
+	storage.StoreURLTestSample("deleted", 1, 3, 10, at)
 	storage.StoreURLTestLinkResult("deleted", "https://example.com/", true)
 	storage.StoreURLTestFailure("failed", at)
 	storage.UpdateURLTestHistory(map[string]*adapter.URLTestHistory{"passed": {Time: at, Delay: 20}}, []string{"deleted"})
