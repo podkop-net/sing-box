@@ -169,7 +169,9 @@ func TestFallbackGroupProbedInUse(t *testing.T) {
 			require.NotNil(t, reserve.history.LoadURLTestHistory("c"))
 			require.False(t, reserve.inUse())
 			s.loss.requireNoProbe(t, "the servers of an idle fallback were probed")
-			// its choice goes by the URL tests, at once
+			// its choice goes by the URL tests, at once, once the delays of the rounds are
+			// forgotten: the member in use is compared by the least of them
+			forgetRounds(reserve, "b", "c")
 			for _, fast := range []string{"c", "b"} {
 				setResult(reserve, "b", 500)
 				setResult(reserve, "c", 500)
@@ -219,6 +221,8 @@ func TestFallbackGroupSwitchProbe(t *testing.T) {
 	reserve := s.reserve.group
 	reserve.loss.interval = defaultLossInterval // one probe before a switch is enough for it
 	s.round(t)
+	// the member in use is compared by the least delay of its rounds
+	forgetRounds(reserve, "b", "c")
 	setResult(reserve, "b", 10)
 	setResult(reserve, "c", 500)
 	settle(t, reserve)

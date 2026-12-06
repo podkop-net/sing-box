@@ -297,19 +297,19 @@ func indexOf(links []string, link string) int {
 
 func TestURLTestSampleMedian(t *testing.T) {
 	history := urltest.NewHistoryStorage()
-	require.Equal(t, uint16(50), history.StoreURLTestSample("a", 10, 5, 50))
-	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 11, 5, 60))
-	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 12, 5, 55))
+	require.Equal(t, uint16(50), history.StoreURLTestSample("a", 10, 5, 50, time.Now()))
+	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 11, 5, 60, time.Now()))
+	require.Equal(t, uint16(55), history.StoreURLTestSample("a", 12, 5, 55, time.Now()))
 	// round 13 did not answer: no sample; one stray test moves the median a little only
-	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 14, 5, 2000))
+	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 14, 5, 2000, time.Now()))
 	// a later test of the same round replaces its sample
-	require.Equal(t, uint16(54), history.StoreURLTestSample("a", 14, 5, 52))
+	require.Equal(t, uint16(54), history.StoreURLTestSample("a", 14, 5, 52, time.Now()))
 	// round 10 is out of the last five rounds
-	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 15, 5, 70))
+	require.Equal(t, uint16(58), history.StoreURLTestSample("a", 15, 5, 70, time.Now()))
 	require.Len(t, history.LoadURLTestSamples("a"), 4)
 	history.StoreURLTestFailure("a", time.Now())
 	require.Empty(t, history.LoadURLTestSamples("a"))
-	require.Equal(t, uint16(80), history.StoreURLTestSample("a", 16, 5, 80))
+	require.Equal(t, uint16(80), history.StoreURLTestSample("a", 16, 5, 80, time.Now()))
 }
 
 // A member that does not answer the URL of the round is tested with the next one: available
@@ -366,7 +366,7 @@ func TestClientTestKeepsTheMedian(t *testing.T) {
 	link, _ := testURL(t, 0)
 	member := newTestMember(C.TypeVLESS, "a", dialWorking)
 	history := urltest.NewHistoryStorage()
-	history.StoreURLTestSample("a", 5, 3, 40)
+	history.StoreURLTestSample("a", 5, 3, 40, time.Now())
 	history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 40})
 	slow, _ := testURL(t, 150*time.Millisecond)
 	result := URLTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, slow, time.Minute, true, true)
@@ -377,7 +377,7 @@ func TestClientTestKeepsTheMedian(t *testing.T) {
 	require.False(t, failed)
 
 	single := urltest.NewHistoryStorage()
-	single.StoreURLTestSample("a", 5, 1, 40)
+	single.StoreURLTestSample("a", 5, 1, 40, time.Now())
 	URLTestOutbounds(context.Background(), nil, single, log.NewNOPFactory().Logger(), []adapter.Outbound{member}, slow, time.Minute, true, true)
 	require.GreaterOrEqual(t, single.LoadURLTestHistory("a").Delay, uint16(150))
 	_ = link
