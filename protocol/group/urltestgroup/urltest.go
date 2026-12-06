@@ -576,8 +576,9 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 }
 
 // selectAmong is Select without the members that skip says to pass over. The fastest of the
-// outbounds is chosen, by the tolerance; only when none of them is a candidate, the first
-// fallback that is, in the order of the list.
+// outbounds is chosen, by the tolerance, the member in use by the least of its recent delays
+// (inUseHistory); only when none of them is a candidate, the first fallback that is, in the
+// order of the list.
 func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history *adapter.URLTestHistory) bool) (adapter.Outbound, bool) {
 	var minDelay uint16
 	var minOutbound adapter.Outbound
@@ -595,7 +596,7 @@ func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history
 		tag := group.RealTag(selected, network)
 		if history := g.history.LoadURLTestHistory(tag); history != nil && (skip == nil || !skip(tag, history)) {
 			minOutbound = selected
-			minDelay = view.delay(tag, history)
+			minDelay = view.delay(tag, g.inUseHistory(tag, history))
 		}
 	}
 	for _, detour := range g.outbounds {
@@ -652,6 +653,38 @@ func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history
 		return nil, false
 	}
 	return minOutbound, true
+}
+
+// inUseHistory is the result of the member in use as a selection compares it (podkop-engine):
+// its delay is the least its rounds stored within urltest.LeastWindow, or the one stored last
+// when that is less.
+//
+// The URL test of the member in use waits in the queue that the group's traffic through it
+// fills, a download, and the tests of the other members do not. On a stand where it measured
+// 45 ms idle and the next member 209 ms, it measured 251 to 273 ms under one download; the group
+// switched, the queue drained, the member was the fastest again, and the group switched back:
+// 10 switches in the 20 rounds of a download of 10 minutes. The least delay over a window is
+// the delay of its path without that queue, as TCP keeps the least RTT of a connection (Linux,
+// over 5 minutes) and LEDBAT the base delay of a path (RFC 6817); a member that really became
+// slower is left once its faster rounds are older than the window. The other members are
+// compared by the delay they measure now: the least of a candidate that became slower would be
+// its old delay, and the group would switch to it. A member whose test failed has no result and
+// no window (urltest.HistoryStorage.StoreURLTestFailure): it is left at once, as before.
+//
+// On a VM stand at podkop's cadence (a round a minute, the median of five URLs), a download of
+// 15 minutes through a member with a full queue switched the group 4 times without the window
+// and not once with it; past the first 5 minutes of a download the member stays only while its
+// loaded delay is within the tolerance of the next one, and in one case of three the group
+// switched twice. A member that really became slower by 100 ms was left 415 s after its delay
+// rose, against 175 s without the window (lab/runs/2026-12-06-f98min/RESULTS.md). The window
+// holds at intervals of a minute or less: at 3 minutes it holds one loaded round of two, at 5
+// minutes none (lab/runs/2026-12-06-f98min/REVIEW-f98min.md, F1).
+func (g *URLTestGroup) inUseHistory(tag string, history *adapter.URLTestHistory) *adapter.URLTestHistory {
+	least, loaded := g.history.LoadURLTestLeast(tag, time.Now())
+	if !loaded || least >= history.Delay {
+		return history
+	}
+	return &adapter.URLTestHistory{Time: history.Time, Delay: least}
 }
 
 func (g *URLTestGroup) isFallback(detour adapter.Outbound) bool {
@@ -931,7 +964,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 					}
 					delay := testResult.delay
 					if plan.keep > 0 {
-						delay = b.history.StoreURLTestSample(tag, plan.round, plan.keep, delay)
+						delay = b.history.StoreURLTestSample(tag, plan.round, plan.keep, delay, time.Now())
 						b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms, the median of the last ", plan.keep, " rounds ", delay, "ms")
 					} else {
 						b.logger.Debug("outbound ", tag, " available: ", delay, "ms")

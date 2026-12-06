@@ -8,7 +8,8 @@ import (
 // historyDetail is what a HistoryStorage keeps of a tag beyond its last delay, under the lock of
 // the storage: when its last URL test failed, while it has passed none since, and what its last
 // download test found (for a block detector); the delays the URL tests of the last rounds
-// measured (its delay is their median, over keeps[tag] rounds); whether its last URL test with a
+// measured (its delay is their median, over keeps[tag] rounds), and those medians over the last
+// LeastWindow, with when they were measured; whether its last URL test with a
 // URL answered, per URL (a server may not reach one operator for good, as its hoster blocks it,
 // and a URL that answered through it last time is the one to try once more after the URL of a
 // round did not); its loss probes; what its last UDP test found.
@@ -18,8 +19,15 @@ type historyDetail struct {
 	udp       map[string]UDPResult
 	samples   map[string][]Sample
 	keeps     map[string]int
+	medians   map[string][]storedDelay
 	links     map[string]map[string]bool
 	losses    map[string]*lossState
+}
+
+// storedDelay is a median StoreURLTestSample kept, and the time of the test it was stored at.
+type storedDelay struct {
+	at    time.Time
+	delay uint16
 }
 
 func newHistoryDetail() historyDetail {
@@ -29,6 +37,7 @@ func newHistoryDetail() historyDetail {
 		udp:       make(map[string]UDPResult),
 		samples:   make(map[string][]Sample),
 		keeps:     make(map[string]int),
+		medians:   make(map[string][]storedDelay),
 		links:     make(map[string]map[string]bool),
 		losses:    make(map[string]*lossState),
 	}
@@ -42,6 +51,7 @@ func (d *historyDetail) forget(tag string) {
 	delete(d.udp, tag)
 	delete(d.samples, tag)
 	delete(d.keeps, tag)
+	delete(d.medians, tag)
 	delete(d.links, tag)
 	delete(d.losses, tag)
 }
@@ -120,6 +130,7 @@ func (s *HistoryStorage) StoreURLTestFailure(tag string, at time.Time) {
 	// what was found of its UDP
 	delete(s.detail.samples, tag)
 	delete(s.detail.keeps, tag)
+	delete(s.detail.medians, tag)
 	delete(s.detail.udp, tag)
 	s.detail.failures[tag] = at
 	s.notifyUpdated()
@@ -134,8 +145,10 @@ func (s *HistoryStorage) StoreURLTestFailure(tag string, at time.Time) {
 // another), and one stray test does not move it. A round whose URL did not answer through
 // the member has no sample: it is left out, not counted as slow. A later sample of the same
 // round replaces the earlier one. The median of an even number is the mean of the two
-// middle ones.
-func (s *HistoryStorage) StoreURLTestSample(tag string, round int64, keep int, delay uint16) uint16 {
+// middle ones. The median is kept with at, the time of the test, for LoadURLTestLeast, once it
+// is of keep rounds: before, at a start, after a failure or a pause of the rounds, it is the
+// delay to some of the URLs only.
+func (s *HistoryStorage) StoreURLTestSample(tag string, round int64, keep int, delay uint16, at time.Time) uint16 {
 	if keep < 1 {
 		keep = 1
 	}
@@ -151,7 +164,39 @@ func (s *HistoryStorage) StoreURLTestSample(tag string, round int64, keep int, d
 	kept = append(kept, Sample{Round: round, Delay: delay})
 	s.detail.samples[tag] = kept
 	s.detail.keeps[tag] = keep
-	return median(kept)
+	result := median(kept)
+	medians := slices.DeleteFunc(s.detail.medians[tag], func(stored storedDelay) bool {
+		return at.Sub(stored.at) >= LeastWindow
+	})
+	if len(kept) >= keep {
+		medians = append(medians, storedDelay{at: at, delay: result})
+	}
+	s.detail.medians[tag] = medians
+	return result
+}
+
+// LeastWindow is how long a median StoreURLTestSample kept counts for LoadURLTestLeast
+// (podkop-engine): 5 minutes, as long as Linux keeps the least RTT of a TCP connection
+// (net.ipv4.tcp_min_rtt_wlen, 300 s) and Tailscale the best latency of a DERP region. It holds
+// at test intervals of a minute or less: at 3 minutes it keeps one loaded round of two, at 5
+// minutes none.
+const LeastWindow = 5 * time.Minute
+
+// LoadURLTestLeast returns the least of the medians StoreURLTestSample kept of a tag within
+// LeastWindow before now, and whether there is one (podkop-engine). A failed URL test of the tag
+// (StoreURLTestFailure) takes them away with its result.
+func (s *HistoryStorage) LoadURLTestLeast(tag string, now time.Time) (least uint16, loaded bool) {
+	if s == nil {
+		return
+	}
+	s.access.RLock()
+	defer s.access.RUnlock()
+	for _, stored := range s.detail.medians[tag] {
+		if now.Sub(stored.at) < LeastWindow && (!loaded || stored.delay < least) {
+			least, loaded = stored.delay, true
+		}
+	}
+	return
 }
 
 // URLTestSmoothed tells whether the delay of a tag is the median of several rounds
