@@ -1,3 +1,5 @@
+//go:build linux && !podkop_slim
+
 package local
 
 import (

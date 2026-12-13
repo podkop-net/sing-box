@@ -4,7 +4,16 @@ package include
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/experimental/deprecated"
@@ -117,3 +126,66 @@ func TestPodkopNaiveOutbound(t *testing.T) {
 		require.ErrorContains(t, err, "rebuild with -tags with_naive_outbound")
 	}
 }
+
+// What podkop-engine leaves out and podkop-engine-full has (podkop_slim without podkop_full):
+// a configuration that asks for it is refused when it is loaded, with the message of its
+// feature followed by notIncludedFull (podkop_tags_slim_test.go), and podkop-engine-full loads it
+// (podkop_tags_full_test.go).
+var podkopFullFeatures = []struct {
+	config  string
+	feature string
+}{
+	{`{"route": {"find_neighbor": true}}`, neighborFeature},
+	{`{"route": {"rules": [{"source_mac_address": ["00:11:22:33:44:55"], "action": "reject"}]}}`, neighborFeature},
+	{`{"route": {"rules": [{"type": "logical", "mode": "or", "rules": [{"source_hostname": ["laptop"]}, {"domain": ["example.com"]}], "action": "reject"}]}}`, neighborFeature},
+	{`{"dns": {"rules": [{"source_mac_address": ["00:11:22:33:44:55"], "action": "reject"}]}}`, neighborFeature},
+	{`{"dns": {"servers": [{"type": "local", "tag": "local", "neighbor_domain": [".lan"]}]}}`, neighborFeature},
+	{`{"dns": {"rules": [{"domain": ["example.com"], "action": "predefined", "answer": ["example.com. IN A 192.0.2.1"]}]}}`, "DNS record as text"},
+	{`{"outbounds": [{"type": "vless", ` + testServer + `, ` + testUUID + `, "tls": {"enabled": true, "server_name": "example.com", "kernel_tx": true}}]}`, kernelTLSFeature},
+	{`{"outbounds": [{"type": "trojan", ` + testServer + `, "password": "p", "tls": {"enabled": true, "server_name": "example.com", "utls": {"enabled": true, "fingerprint": "chrome"}, "kernel_rx": true}}]}`, kernelTLSFeature},
+	{`{"outbounds": [{"type": "hysteria2", ` + testServer + `, "password": "p", "tls": {"enabled": true, "server_name": "example.com", "kernel_tx": true}}]}`, kernelTLSFeature},
+	{`{"dns": {"servers": [{"type": "tls", "tag": "dot", "server": "127.0.0.1", "tls": {"kernel_tx": true}}]}}`, kernelTLSFeature},
+	{`{"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": 0, "tls": {"enabled": true, ` + testCertificate + `, "kernel_tx": true}}]}`, kernelTLSFeature},
+	{`{"outbounds": [{"type": "hysteria2", "password": "p", "tls": {"enabled": true, "server_name": "example.com"}, ` + testRealm + `, "port_mapping": {"enabled": true}}}]}`, "hysteria2 realm port_mapping"},
+}
+
+const (
+	neighborFeature  = "neighbor resolver (find_neighbor, source_mac_address, source_hostname, neighbor_domain)"
+	kernelTLSFeature = "kernel TLS (kernel_tx, kernel_rx)"
+	testRealm        = `"realm": {"server_url": "https://realm.example.com", "realm_id": "r1", "stun_servers": ["192.0.2.1:3478"]`
+)
+
+// The realm of a hysteria2 outbound works in podkop-engine too; only its port mapping is left out.
+func TestPodkopHysteria2Realm(t *testing.T) {
+	for _, portMapping := range []string{``, `, "port_mapping": {"enabled": false}`} {
+		outbound := `{"type": "hysteria2", "password": "p", "tls": {"enabled": true, "server_name": "example.com"}, ` + testRealm + portMapping + `}}`
+		require.NoError(t, newBox(`{"outbounds": [`+outbound+`]}`), outbound)
+	}
+}
+
+// testCertificate is the certificate and key options of a TLS server: a self-signed
+// certificate made for the tests.
+var testCertificate = func() string {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		DNSNames:     []string{"example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		panic(err)
+	}
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
+	return `"certificate": [` + strconv.Quote(string(certificatePEM)) + `], "key": [` + strconv.Quote(string(keyPEM)) + `]`
+}()

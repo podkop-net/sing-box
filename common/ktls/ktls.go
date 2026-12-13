@@ -1,4 +1,4 @@
-//go:build linux && go1.25 && badlinkname
+//go:build linux && go1.25 && badlinkname && (!podkop_slim || podkop_full)
 
 package ktls
 

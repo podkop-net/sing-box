@@ -31,6 +31,9 @@ func NewServerWithOptions(options ServerOptions) (ServerConfig, error) {
 	if !options.Options.Enabled {
 		return nil, nil
 	}
+	if (options.Options.KernelTx || options.Options.KernelRx) && errKernelTLSNotIncluded != nil {
+		return nil, errKernelTLSNotIncluded
+	}
 	if !options.KTLSCompatible {
 		if options.Options.KernelTx {
 			options.Logger.Warn("enabling kTLS TX in current scenarios will definitely reduce performance, please checkout https://sing-box.sagernet.org/configuration/shared/tls/#kernel_tx")

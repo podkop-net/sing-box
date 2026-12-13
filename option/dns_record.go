@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/base64"
 	"slices"
-	"strings"
 
 	"github.com/sagernet/sing-box/schema"
 	"github.com/sagernet/sing/common/buf"
@@ -131,16 +130,6 @@ func (o *DNSRecordOptions) UnmarshalJSON(data []byte) error {
 	}
 	o.RR = record
 	return nil
-}
-
-func parseDNSRecord(stringValue string) (dns.RR, error) {
-	if len(stringValue) > 0 && stringValue[len(stringValue)-1] != '\n' {
-		stringValue += "\n"
-	}
-	parser := dns.NewZoneParser(strings.NewReader(stringValue), "", "")
-	parser.SetDefaultTTL(defaultDNSRecordTTL)
-	record, _ := parser.Next()
-	return record, parser.Err()
 }
 
 func (o *DNSRecordOptions) unmarshalBase64(binary []byte) error {

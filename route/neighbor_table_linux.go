@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && (!podkop_slim || podkop_full)
 
 package route
 

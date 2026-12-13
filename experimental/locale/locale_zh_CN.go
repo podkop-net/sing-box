@@ -1,3 +1,5 @@
+//go:build !podkop_slim
+
 package locale
 
 var warningMessageForEndUsers = "\n\n如果您不明白此消息意味着什么：您的配置文件已过时，且将很快不可用。请联系您的配置提供者以更新配置。"

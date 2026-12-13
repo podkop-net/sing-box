@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build linux && go1.25 && badlinkname
+//go:build linux && go1.25 && badlinkname && (!podkop_slim || podkop_full)
 
 package ktls
 

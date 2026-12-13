@@ -51,6 +51,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
 	}
+	// podkop-engine: a build without the port mapping of a realm refuses it (realm_portmap_slim.go)
+	if options.Realm != nil && options.Realm.PortMapping != nil && options.Realm.PortMapping.Enabled && errRealmPortMappingNotIncluded != nil {
+		return nil, errRealmPortMappingNotIncluded
+	}
 	tlsServerAddress, tlsOptions, err := outboundTLSOptions(options)
 	if err != nil {
 		return nil, err
