@@ -12,12 +12,7 @@ type LinuxWIFIMonitor struct {
 }
 
 func NewWIFIMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
-	monitors := []func(func(adapter.WIFIState)) (WIFIMonitor, error){
-		newNetworkManagerMonitor,
-		newIWDMonitor,
-		newWpaSupplicantMonitor,
-		newConnManMonitor,
-	}
+	monitors := wifiMonitorFactories // podkop-engine: wifi_linux_dbus.go, or wpa_supplicant alone with podkop_slim
 	var errors []error
 	for _, factory := range monitors {
 		monitor, err := factory(callback)

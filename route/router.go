@@ -80,6 +80,10 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 }
 
 func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) error {
+	// podkop-engine: a build without the neighbor resolver refuses a configuration that needs it
+	if r.needFindNeighbor && errNeighborResolverNotIncluded != nil && !(r.platformInterface != nil && r.platformInterface.UsePlatformNeighborResolver()) {
+		return errNeighborResolverNotIncluded
+	}
 	for i, options := range rules {
 		err := R.ValidateNoNestedRuleActions(options)
 		if err != nil {
