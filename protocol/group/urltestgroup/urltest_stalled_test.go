@@ -190,3 +190,29 @@ func TestSilentConnectionsOfADeadMemberAreClosed(t *testing.T) {
 	_, err = late.Write([]byte("open"))
 	require.NoError(t, err)
 }
+
+// A direct (or interface) member with a fallback: when it stops answering and the group falls
+// back, its silent connections are closed too, while one that still receives is left alone.
+func TestSilentConnectionsOfADeadDirectMemberAreClosed(t *testing.T) {
+	link, _ := testURL(t, 0)
+	direct := newTestMember(C.TypeDirect, "direct", dialWorking)
+	fb := newTestMember(C.TypeVLESS, "fb", dialWorking)
+	_, group := newTestFallbackGroup(t, link, "", members(direct), members(fb), map[string]uint16{"direct": 100, "fb": 200})
+	t.Cleanup(func() { group.Close() })
+	flows := watchTestFlows(group)
+	silent := trackedFlow(t, flows, direct, 1000)
+	idle := trackedFlow(t, flows, direct, 0)
+	time.Sleep(150 * time.Millisecond)
+	active := trackedFlow(t, flows, direct, 1000)
+	group.history.StoreURLTestFailure("direct", time.Now())
+	settle(t, group)
+	waitSelected(t, group, "fb")
+	open := func() int { return flows.ConnectionsLen() }
+	require.Eventually(t, func() bool { return open() == 1 }, 5*time.Second, 5*time.Millisecond, "the silent connections of the direct member that is down stay open")
+	_, err := active.Write([]byte("still receives"))
+	require.NoError(t, err)
+	_, err = silent.Write([]byte("closed"))
+	require.Error(t, err)
+	_, err = idle.Write([]byte("closed"))
+	require.Error(t, err)
+}

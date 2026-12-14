@@ -241,7 +241,14 @@ func (g *URLTestGroup) closeSilent() {
 	}
 	selectedTCP, selectedUDP := g.selectedOutboundTCP.Load(), g.selectedOutboundUDP.Load()
 	for _, member := range g.members {
-		if member == selectedTCP || member == selectedUDP || !watchResponses(member) {
+		if member == selectedTCP || member == selectedUDP {
+			continue
+		}
+		if _, isGroup := member.(adapter.OutboundGroup); isGroup {
+			continue
+		}
+		switch member.Type() {
+		case C.TypeBlock, C.TypeDNS:
 			continue
 		}
 		tag := group.RealTag(member, N.NetworkTCP)
