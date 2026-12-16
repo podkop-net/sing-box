@@ -315,7 +315,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	if err != nil {
 		return nil, err
 	}
-	uConn, err := newUClient(conn, uConfig, e.uClient.id, e.uClient.chachaFirstReality)
+	uConn, err := newUClient(conn, uConfig, e.uClient.id, e.uClient.chachaFirstReality, e.uClient.noMLKEM)
 	if err != nil {
 		return nil, err
 	}
