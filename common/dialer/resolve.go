@@ -2,6 +2,7 @@ package dialer
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -73,6 +74,33 @@ type resolveParallelNetworkDialer struct {
 	dialer ParallelNetworkDialer
 }
 
+// notResolved is the error of a dial whose destination's name was not resolved (podkop-engine).
+//
+// A lookup that got a reply with a response code (NXDOMAIN, SERVFAIL, REFUSED) fails with
+// that code as its error, dns.RcodeError. The same type is how a DNS server reports such a
+// reply to the DNS client, which takes an error of a server that carries a code for the
+// server's reply to the question it was asked (dns/client.go, exchangeToTransport). So the
+// dialer of a DNS server returned the code of the lookup of the server's own name, and the
+// client answered every question sent to that server with it: with a resolver that says
+// NXDOMAIN for the name of a DoH or DoT server (a filter, a resolver that lies) every name a
+// device asked did not exist, the reply was final, and the servers behind that one were not
+// asked. The same came through a proxy with such a name that a DNS server is reached by.
+//
+// For the caller of a dialer a name that is not resolved is a failure to connect, whatever
+// the reply to the lookup was: the error keeps its text and no longer carries the code. Any
+// other error of a lookup is returned as it is (a deadline, a cancel, a failure that was
+// logged, a server that is not waited for), with what its callers read in it.
+func notResolved(err error) error {
+	var code interface {
+		error
+		Rcode() int
+	}
+	if errors.As(err, &code) {
+		return E.New(err.Error())
+	}
+	return err
+}
+
 func (d *resolveDialer) initialize() error {
 	d.initOnce.Do(d.initServer)
 	return d.initErr
@@ -101,7 +129,7 @@ func (d *resolveDialer) DialContext(ctx context.Context, network string, destina
 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
 	addresses, err := d.router.Lookup(probesock.Without(ctx), destination.Fqdn, d.queryOptions)
 	if err != nil {
-		return nil, err
+		return nil, notResolved(err)
 	}
 	if d.parallel {
 		return N.DialParallel(ctx, d.dialer, network, destination, addresses, addresses[0].Is6(), d.fallbackDelay)
@@ -133,7 +161,7 @@ func (d *resolveDialer) ListenPacketWithDestination(ctx context.Context, destina
 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
 	addresses, err := d.router.Lookup(probesock.Without(ctx), destination.Fqdn, d.queryOptions)
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, notResolved(err)
 	}
 	return N.ListenSerial(ctx, d.dialer, destination, addresses)
 }
@@ -166,7 +194,7 @@ func (d *resolveParallelNetworkDialer) DialParallelNetwork(ctx context.Context, 
 		ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
 		destinationAddresses, err = d.router.Lookup(probesock.Without(ctx), destination.Fqdn, d.queryOptions)
 		if err != nil {
-			return nil, err
+			return nil, notResolved(err)
 		}
 	}
 	if fallbackDelay == 0 {
@@ -195,7 +223,7 @@ func (d *resolveParallelNetworkDialer) ListenSerialNetworkPacket(ctx context.Con
 		ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
 		destinationAddresses, err = d.router.Lookup(probesock.Without(ctx), destination.Fqdn, d.queryOptions)
 		if err != nil {
-			return nil, netip.Addr{}, err
+			return nil, netip.Addr{}, notResolved(err)
 		}
 	}
 	return d.dialer.ListenSerialNetworkPacket(ctx, destination, destinationAddresses, strategy)
