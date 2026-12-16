@@ -106,7 +106,7 @@ func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	uConn, err := newUClient(conn, c.config.Clone(), c.id, c.chachaFirst)
+	uConn, err := newUClient(conn, c.config.Clone(), c.id, c.chachaFirst, c.noMLKEM)
 	if err != nil {
 		return nil, err
 	}

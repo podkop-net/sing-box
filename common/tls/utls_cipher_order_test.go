@@ -88,7 +88,7 @@ func buildHello(t *testing.T, name string, chachaFirst bool) []byte {
 	id, err := uTLSClientHelloID(name)
 	require.NoError(t, err, name)
 	cryptotest.SetGlobalRandom(t, 20261205)
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com", NextProtos: []string{"h2", "http/1.1"}}, id, chachaFirst)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com", NextProtos: []string{"h2", "http/1.1"}}, id, chachaFirst, false)
 	require.NoError(t, err, name)
 	require.NoError(t, uConn.BuildHandshakeState(), name)
 	return uConn.HandshakeState.Hello.Raw

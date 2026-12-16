@@ -3,6 +3,8 @@
 package tls
 
 import (
+	"crypto/ecdh"
+	"crypto/rand"
 	"net"
 	"slices"
 
@@ -20,8 +22,13 @@ var (
 )
 
 // newUClient makes the uTLS connection of a fingerprint. chachaFirst: a fingerprint of the
-// Chrome family is the one of a CPU without AES hardware (utls.cipher_order).
-func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chachaFirst bool) (*utls.UConn, error) {
+// Chrome family is the one of a CPU without AES hardware (utls.cipher_order). noMLKEM: the
+// hello goes without the X25519MLKEM768 group and key share (a candidate of the fingerprint
+// fallback); they leave the specification before its keys are made, so no ML-KEM-768 key
+// and no X25519 key of the hybrid share are generated to be thrown away. A fingerprint
+// without a specification keeps them here: its callers drop them after the first build
+// (dropMLKEM), as before.
+func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chachaFirst bool, noMLKEM bool) (*utls.UConn, error) {
 	var spec *utls.ClientHelloSpec
 	switch {
 	case id == helloFirefox148:
@@ -51,15 +58,75 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chach
 			orderWithoutAESHardware(spec)
 		}
 	}
+	if noMLKEM {
+		dropMLKEMFromSpec(spec)
+	}
 	uConn := utls.UClient(conn, config, utls.HelloCustom)
 	err := uConn.ApplyPreset(spec)
 	if err != nil {
 		return nil, err
 	}
-	if id == helloFirefox148 {
-		reuseHybridX25519KeyShare(uConn)
+	err = fillGREASEECHKey(uConn.Extensions)
+	if err != nil {
+		return nil, err
 	}
 	return uConn, nil
+}
+
+// fillGREASEECHKey gives the GREASE ECH extension of a hello (the Chrome family, Firefox 148)
+// its encapsulated key before uTLS fills the extension in. Left empty, uTLS takes the key
+// from a whole HPKE sender setup against a fixed dummy public key: a key pair, a key exchange
+// and the key schedule, of which only the sender's public key reaches the wire (measured on
+// a Filogic 820, 2026-12-16: 1.2 ms of the 15.3 ms the engine spends on a REALITY
+// connection). The encapsulated key of DHKEM(X25519) is that public key, so a fresh key
+// pair gives the same field: a point of the curve, new on every connection, as BoringSSL
+// makes it for its own GREASE. It is made after ApplyPreset, so what the preset draws (the
+// key shares, the random, the session ID, the order of Chrome's extensions) is drawn as
+// before.
+func fillGREASEECHKey(extensions []utls.TLSExtension) error {
+	for _, extension := range extensions {
+		grease, isGREASE := extension.(*utls.GREASEEncryptedClientHelloExtension)
+		if !isGREASE || len(grease.EncapsulatedKey) > 0 {
+			continue
+		}
+		key, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		grease.EncapsulatedKey = key.PublicKey().Bytes()
+	}
+	return nil
+}
+
+// dropMLKEMFromSpec is dropMLKEM for a specification whose keys are not made yet. An X25519
+// key share marked to reuse the hybrid's X25519 key (Firefox) gets a key of its own.
+func dropMLKEMFromSpec(spec *utls.ClientHelloSpec) {
+	for _, extension := range spec.Extensions {
+		switch ext := extension.(type) {
+		case *utls.SupportedCurvesExtension:
+			ext.Curves = slices.DeleteFunc(ext.Curves, func(curveID utls.CurveID) bool {
+				return curveID == utls.X25519MLKEM768
+			})
+		case *utls.KeyShareExtension:
+			var hybrid bool
+			ext.KeyShares = slices.DeleteFunc(ext.KeyShares, func(share utls.KeyShare) bool {
+				if share.Group == utls.X25519MLKEM768 {
+					hybrid = true
+					return true
+				}
+				return false
+			})
+			if !hybrid {
+				continue
+			}
+			for i := range ext.KeyShares {
+				// the reuse mark of uTLS is one byte of data (ReuseHybridAndClassicalKeyShares)
+				if ext.KeyShares[i].Group == utls.X25519 && len(ext.KeyShares[i].Data) == 1 {
+					ext.KeyShares[i].Data = nil
+				}
+			}
+		}
+	}
 }
 
 // randomizedSpec is the "randomized" Client Hello of this process, as uTLS builds it from
@@ -100,28 +167,9 @@ func randomizedSpec(id utls.ClientHelloID, nextProtos []string) (*utls.ClientHel
 	return &spec, nil
 }
 
-// reuseHybridX25519KeyShare makes the X25519 key share reuse the X25519 part of
-// X25519MLKEM768, as Firefox does (refraction-networking/utls ReuseHybridAndClassicalKeyShares).
-func reuseHybridX25519KeyShare(uConn *utls.UConn) {
-	keys := uConn.HandshakeState.State13.KeyShareKeys
-	if keys == nil || keys.MlkemEcdhe == nil {
-		return
-	}
-	for _, extension := range uConn.Extensions {
-		keyShares, isKeyShares := extension.(*utls.KeyShareExtension)
-		if !isKeyShares {
-			continue
-		}
-		for i := range keyShares.KeyShares {
-			if keyShares.KeyShares[i].Group == utls.X25519 {
-				keyShares.KeyShares[i].Data = keys.MlkemEcdhe.PublicKey().Bytes()
-				keys.Ecdhe = keys.MlkemEcdhe
-				return
-			}
-		}
-	}
-}
-
+// firefox148Spec: the X25519 key share reuses the X25519 key of X25519MLKEM768, as Firefox
+// does. uTLS makes one key for both from the mark of ReuseHybridAndClassicalKeyShares; until
+// podkop-engine r32 the preset made a key for each and the second was replaced after.
 func firefox148Spec() *utls.ClientHelloSpec {
 	return &utls.ClientHelloSpec{
 		TLSVersMin: utls.VersionTLS12,
@@ -169,11 +217,13 @@ func firefox148Spec() *utls.ClientHelloSpec {
 				utls.ECDSAWithSHA1,
 			}},
 			&utls.SCTExtension{},
-			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
-				{Group: utls.X25519MLKEM768},
-				{Group: utls.X25519}, // reuses the hybrid's X25519 key, see reuseHybridX25519KeyShare
-				{Group: utls.CurveP256},
-			}},
+			&utls.KeyShareExtension{KeyShares: append(
+				utls.ReuseHybridAndClassicalKeyShares(
+					utls.KeyShare{Group: utls.X25519MLKEM768},
+					utls.KeyShare{Group: utls.X25519},
+				),
+				utls.KeyShare{Group: utls.CurveP256},
+			)},
 			&utls.SupportedVersionsExtension{Versions: []uint16{
 				utls.VersionTLS13,
 				utls.VersionTLS12,
