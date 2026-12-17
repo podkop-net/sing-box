@@ -12,12 +12,14 @@ import (
 	"github.com/metacubex/utls/dicttls"
 )
 
-// Fingerprints Xray-core uses for "firefox" and "safari", missing from metacubex/utls
-// (its Firefox 120 / Safari 16.0 carry no X25519MLKEM768 key share, which REALITY
-// servers since Xray-core v26.9.8 require). Specs are ported from
-// refraction-networking/utls@aa6edf4 (HelloFirefox_148, HelloSafari_26_3).
+// Hellos missing from metacubex/utls, whose Firefox 120 and Safari 16.0 carry no
+// X25519MLKEM768 key share, which REALITY servers since Xray-core v26.9.8 require. Safari
+// 26.3 is ported from refraction-networking/utls@aa6edf4 (HelloSafari_26_3), the hello
+// Xray-core sends for "safari". Firefox 162 is the hello Firefox 162.0.1 sent on Linux
+// (recorded 2026-12-17, testdata/hello-firefox162.hex); up to podkop-engine r33 firefox was
+// the Firefox 148 of uTLS (HelloFirefox_148), which Xray-core sends for "firefox".
 var (
-	helloFirefox148 = utls.ClientHelloID{Client: "Firefox", Version: "148"}
+	helloFirefox162 = utls.ClientHelloID{Client: "Firefox", Version: "162"}
 	helloSafari26_3 = utls.ClientHelloID{Client: "Safari", Version: "26.3"}
 )
 
@@ -31,8 +33,19 @@ var (
 func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chachaFirst bool, noMLKEM bool) (*utls.UConn, error) {
 	var spec *utls.ClientHelloSpec
 	switch {
-	case id == helloFirefox148:
-		spec = firefox148Spec()
+	case id == helloChrome155, id == helloEdge159:
+		var err error
+		spec, err = chromium155Spec(id == helloChrome155)
+		if err != nil {
+			return nil, err
+		}
+		// as uTLS has it for a Chrome hello made by ID (the default below)
+		config.PreferSkipResumptionOnNilExtension = true
+		if chachaFirst {
+			orderWithoutAESHardware(spec)
+		}
+	case id == helloFirefox162:
+		spec = firefox162Spec()
 	case id == helloSafari26_3:
 		spec = safari26_3Spec()
 	case id.Client == utls.HelloRandomizedALPN.Client:
@@ -66,14 +79,14 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chach
 	if err != nil {
 		return nil, err
 	}
-	err = fillGREASEECHKey(uConn.Extensions, id.Client == helloFirefox148.Client)
+	err = fillGREASEECHKey(uConn.Extensions, id.Client == helloFirefox162.Client)
 	if err != nil {
 		return nil, err
 	}
 	return uConn, nil
 }
 
-// fillGREASEECHKey gives the GREASE ECH extension of a hello (the Chrome family, Firefox 148)
+// fillGREASEECHKey gives the GREASE ECH extension of a hello (the Chrome family, Firefox)
 // its encapsulated key before uTLS fills the extension in. Left empty, uTLS takes the key
 // from a whole HPKE sender setup against a fixed dummy public key: a key pair, a key exchange
 // and the key schedule, of which only the sender's public key reaches the wire (measured on
@@ -182,10 +195,12 @@ func randomizedSpec(id utls.ClientHelloID, nextProtos []string) (*utls.ClientHel
 	return &spec, nil
 }
 
-// firefox148Spec: the X25519 key share reuses the X25519 key of X25519MLKEM768, as Firefox
-// does. uTLS makes one key for both from the mark of ReuseHybridAndClassicalKeyShares; until
-// podkop-engine r32 the preset made a key for each and the second was replaced after.
-func firefox148Spec() *utls.ClientHelloSpec {
+// firefox162Spec is the hello of Firefox 162. The X25519 key share reuses the X25519 key of
+// X25519MLKEM768, as Firefox does: uTLS makes one key for both from the mark of
+// ReuseHybridAndClassicalKeyShares. Against the Firefox 148 of uTLS: the two ECDHE-ECDSA
+// suites with CBC and the ffdhe groups are gone, session_ticket and psk_key_exchange_modes
+// are there (that hello has neither, unlike Firefox 148 itself).
+func firefox162Spec() *utls.ClientHelloSpec {
 	return &utls.ClientHelloSpec{
 		TLSVersMin: utls.VersionTLS12,
 		TLSVersMax: utls.VersionTLS13,
@@ -199,8 +214,6 @@ func firefox148Spec() *utls.ClientHelloSpec {
 			utls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
 			utls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			utls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-			utls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
 			utls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
 			utls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
 			utls.TLS_RSA_WITH_AES_128_GCM_SHA256,
@@ -219,10 +232,9 @@ func firefox148Spec() *utls.ClientHelloSpec {
 				utls.CurveP256,
 				utls.CurveP384,
 				utls.CurveP521,
-				0x0100, // ffdhe2048
-				0x0101, // ffdhe3072
 			}},
 			&utls.SupportedPointsExtension{SupportedPoints: []uint8{0x0}},
+			&utls.SessionTicketExtension{},
 			&utls.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
 			&utls.StatusRequestExtension{},
 			&utls.FakeDelegatedCredentialsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
@@ -256,6 +268,7 @@ func firefox148Spec() *utls.ClientHelloSpec {
 				utls.ECDSAWithSHA1,
 				utls.PKCS1WithSHA1,
 			}},
+			&utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}},
 			&utls.FakeRecordSizeLimitExtension{Limit: 0x4001},
 			&utls.UtlsCompressCertExtension{Algorithms: []utls.CertCompressionAlgo{
 				utls.CertCompressionZlib,
@@ -267,7 +280,7 @@ func firefox148Spec() *utls.ClientHelloSpec {
 					{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM},
 					{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_CHACHA20_POLY1305},
 				},
-				CandidatePayloadLens: []uint16{223}, // +16: 239
+				CandidatePayloadLens: []uint16{224}, // +16: 240, as recorded with a name of 15 bytes
 			},
 		},
 	}

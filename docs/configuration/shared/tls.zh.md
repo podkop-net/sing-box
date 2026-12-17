@@ -576,6 +576,7 @@ uTLS 是 "crypto/tls" 的一个分支，它提供了 ClientHello 指纹识别阻
 * chrome
 * firefox
 * edge
+* edge159
 * safari
 * 360
 * qq
@@ -585,6 +586,12 @@ uTLS 是 "crypto/tls" 的一个分支，它提供了 ClientHello 指纹识别阻
 * randomized
 
 默认使用 chrome 指纹。
+
+!!! note ""
+
+    `chrome` 发送 Chrome 155 至 159 的 ClientHello，`firefox` 发送 Firefox 162 的，`edge159` 发送
+    Edge 159 的。`edge` 为 Edge 85，与 Xray-core 中 `fp=edge` 的含义相同：部分使用它的服务器会拒绝带有
+    X25519MLKEM768 密钥共享的 ClientHello。
 
 ### ECH 字段
 

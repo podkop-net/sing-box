@@ -107,7 +107,7 @@ const extensionECH = 0xfe0d
 func TestChromeHelloWithoutAESHardware(t *testing.T) {
 	// as TestNewUClientHelloUnchanged: a key share must not read, at random, one byte more
 	t.Setenv("GODEBUG", "cryptocustomrand=0")
-	for _, name := range []string{"chrome", "edge", "chrome_pq"} {
+	for _, name := range []string{"chrome", "edge", "chrome_pq", "edge159"} {
 		desktop := buildHello(t, name, false)
 		require.True(t, bytes.Equal(desktop, buildHello(t, name, false)), "%s: the test is not deterministic", name)
 		router := buildHello(t, name, true)

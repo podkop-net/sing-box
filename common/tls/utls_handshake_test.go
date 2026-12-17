@@ -30,7 +30,7 @@ import (
 // without a share and get to it through a HelloRetryRequest.
 func TestNewUClientHandshake(t *testing.T) {
 	certificate := handshakeCertificate(t)
-	for _, name := range []string{"chrome", "firefox", "safari", "edge"} {
+	for _, name := range []string{"chrome", "firefox", "safari", "edge", "edge159"} {
 		id, err := uTLSClientHelloID(name)
 		require.NoError(t, err, name)
 		for _, test := range []struct {
@@ -45,7 +45,8 @@ func TestNewUClientHandshake(t *testing.T) {
 		} {
 			t.Run(name+"/"+test.label, func(t *testing.T) {
 				spec, err := utls.UTLSIdToSpec(id)
-				if err == nil && test.group == stdtls.X25519MLKEM768 && !offersGroup(&spec, utls.X25519MLKEM768) && id != helloFirefox148 && id != helloSafari26_3 {
+				// the specifications of ours are not uTLS's (err): they offer the hybrid share
+				if err == nil && test.group == stdtls.X25519MLKEM768 && !offersGroup(&spec, utls.X25519MLKEM768) {
 					t.Skip("the fingerprint has no hybrid share")
 				}
 				listener, err := net.Listen("tcp", "127.0.0.1:0")

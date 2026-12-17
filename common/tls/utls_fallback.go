@@ -30,9 +30,10 @@ const (
 	utlsFallbackPaths = 8
 	// The fingerprint with the X25519MLKEM768 key share that the fallback goes on to when the
 	// ClientHello without the key share is refused (by a REALITY server since Xray-core
-	// v26.9.8) or not let through. Measured in October 2026: it passes the Russian DPI that
-	// freezes the connections of chrome (Chrome 133 with the key share), and of safari and
-	// randomized as well, when many are made to one server at once.
+	// v26.9.8) or not let through. It passes the Russian DPI that freezes the connections of
+	// Chrome 133 with the key share (chrome up to podkop-engine r33), and of safari and
+	// randomized as well, when many are made to one server at once: measured with Firefox 148
+	// in October 2026, with Firefox 148 and 162 in December.
 	utlsFallbackWithKeyShare = "firefox"
 	// lines remembered so as not to be repeated
 	utlsFallbackLines = 64

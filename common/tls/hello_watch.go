@@ -15,9 +15,12 @@ import (
 // The uTLS fingerprint fallback (podkop-engine).
 //
 // Since 2026 the Russian DPI freezes the connections of some browser ClientHellos to a
-// server when many are made to it at once: chrome (Chrome 133, with the X25519MLKEM768 key
-// share), safari and randomized among them; the same ClientHello without the key share,
-// and firefox, pass (measured in October 2026). A frozen ClientHello is never
+// server when many are made to it at once: Chrome 133 with the X25519MLKEM768 key share
+// (chrome up to podkop-engine r33), safari and randomized among them; the same ClientHello
+// without the key share, and the Firefox 148 of firefox then, pass (measured in October
+// 2026). In December 2026 a freeze held every ClientHello to that server for 4.5 to 5
+// minutes, whatever its fingerprint, and the hellos of Chrome 155, Edge 159 and Firefox 162
+// set none off (four routers on four lines). A frozen ClientHello is never
 // acknowledged; the handshake waits out its whole timeout, and so does every connection
 // after it for a while. With the fallback on, a client tries its ClientHellos in this order
 // and keeps the first that a server takes and the path lets through:

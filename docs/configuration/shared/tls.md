@@ -582,6 +582,7 @@ Available fingerprint values:
 * chrome
 * firefox
 * edge
+* edge159
 * safari
 * 360
 * qq
@@ -591,6 +592,12 @@ Available fingerprint values:
 * randomized
 
 Chrome fingerprint will be used if empty.
+
+!!! note ""
+
+    `chrome` sends the ClientHello of Chrome 155 to 159, `firefox` the one of Firefox 162 and
+    `edge159` the one of Edge 159. `edge` is Edge 85, as Xray-core means `fp=edge`: some servers
+    given with it refuse a ClientHello with the X25519MLKEM768 key share.
 
 ### ECH Fields
 

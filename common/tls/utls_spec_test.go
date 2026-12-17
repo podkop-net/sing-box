@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net"
 	"runtime"
+	"slices"
 	"testing"
 	"testing/cryptotest"
 
@@ -14,11 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var specFingerprints = []string{"chrome", "edge", "ios", "qq", "360", "android"}
+// the fingerprints whose specification is uTLS's own (chrome, edge159, firefox and safari
+// have specifications of ours: TestHellosAsBrowsersSendThem)
+var specFingerprints = []string{"edge", "ios", "qq", "360", "android"}
 
 // A hello built from the specification of a fingerprint is the hello uTLS builds from the
-// fingerprint's ID: the same random stream gives the same bytes, the shuffled extension
-// order of Chrome included. One extension is compared by its form: GREASE ECH. Its key comes
+// fingerprint's ID: the same random stream gives the same bytes. One extension is compared
+// by its form: GREASE ECH. Its key comes
 // from a key generation of ours instead of uTLS's HPKE setup (fillGREASEECHKey), drawn after
 // the preset, so the random bytes of this one extension differ (the key, the configuration
 // ID, the choice of the cipher suite and of the payload's length, the payload) and nothing
@@ -113,7 +116,7 @@ func extensionOf[T utls.TLSExtension](uConn *utls.UConn) (found T, ok bool) {
 // The GREASE ECH key is filled before uTLS would make it with an HPKE setup: 32 bytes, new
 // on every connection, and the hello carries it.
 func TestGREASEECHKeyFilled(t *testing.T) {
-	for _, name := range []string{"chrome", "firefox", "chrome_pq"} {
+	for _, name := range []string{"chrome", "firefox", "chrome_pq", "edge159"} {
 		id, err := uTLSClientHelloID(name)
 		require.NoError(t, err, name)
 		var keys [][]byte
@@ -173,7 +176,7 @@ func TestGREASEECHKeyOfFirefoxIsRandom(t *testing.T) {
 // Firefox sends one X25519 key twice: in the X25519MLKEM768 key share and in the X25519 one.
 // uTLS makes it once from the mark in the specification.
 func TestFirefoxKeyShareReuse(t *testing.T) {
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, helloFirefox148, false, false)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, helloFirefox162, false, false)
 	require.NoError(t, err)
 	require.NoError(t, uConn.BuildHandshakeState())
 	keyShares, has := extensionOf[*utls.KeyShareExtension](uConn)
@@ -200,7 +203,7 @@ func TestFirefoxKeyShareReuse(t *testing.T) {
 // dropping the group from a built hello (dropMLKEM), which callers still run and which now
 // changes nothing.
 func TestNewUClientWithoutMLKEM(t *testing.T) {
-	for _, name := range []string{"chrome", "firefox", "safari", "edge", "ios"} {
+	for _, name := range []string{"chrome", "firefox", "safari", "edge", "ios", "edge159"} {
 		id, err := uTLSClientHelloID(name)
 		require.NoError(t, err, name)
 		cryptotest.SetGlobalRandom(t, 20261216)
@@ -241,6 +244,14 @@ func TestNewUClientWithoutMLKEM(t *testing.T) {
 		require.Equal(t, len(helloHead(t, name, old.HandshakeState.Hello.Raw)), len(helloHead(t, name, fromSpec)), name)
 		_, extensionsOld := parseHello(t, old.HandshakeState.Hello.Raw)
 		_, extensionsNew := parseHello(t, fromSpec)
+		// the padding of a hello of 256 to 511 bytes (edge159) goes by its length, which the
+		// payload of the GREASE ECH extension, drawn for each hello, changes
+		withoutPadding := func(extensions []helloExtension) []helloExtension {
+			return slices.DeleteFunc(extensions, func(extension helloExtension) bool {
+				return extension.kind == 0x0015
+			})
+		}
+		extensionsOld, extensionsNew = withoutPadding(extensionsOld), withoutPadding(extensionsNew)
 		require.Equal(t, len(extensionsOld), len(extensionsNew), name)
 		for i, extension := range extensionsOld {
 			require.Equal(t, extension.kind, extensionsNew[i].kind, "%s: extension %d", name, i)
@@ -264,10 +275,11 @@ func firstDifference(a []byte, b []byte) int {
 }
 
 // Once the handshake state is released, a connection made from the specification holds less
-// than one made by ID. For chrome, 2000 connections on nexus: with utls v1.9.0-alpha.1 (sing-box
-// 1.14.5 and later) 1172 to 1191 bytes less a connection over 10 runs of both tag sets (4126 to
-// 4139 by ID, 2951 to 2953 by specification); with v1.8.7 (r29) 2847 to 2855 less, the
-// X25519MLKEM768 key share (1216 bytes) among them. The floor is 1 KiB.
+// than one made by ID. For the Chrome 133 of chrome up to podkop-engine r33, 2000 connections on
+// nexus: with utls v1.9.0-alpha.1 (sing-box 1.14.5 and later) 1172 to 1191 bytes less a
+// connection over 10 runs of both tag sets (4126 to 4139 by ID, 2951 to 2953 by specification);
+// with v1.8.7 (r29) 2847 to 2855 less, the X25519MLKEM768 key share (1216 bytes) among them.
+// chrome has no ID in uTLS since: its specification is ours and never kept.
 func TestNewUClientSpecReleased(t *testing.T) {
 	const connections = 2000
 	held := func(name string, create func(config *utls.Config) *utls.UConn) int {
@@ -300,8 +312,5 @@ func TestNewUClientSpecReleased(t *testing.T) {
 		})
 		t.Logf("%s: %d bytes held per connection by ID, %d by specification, %d less", name, byID, bySpec, byID-bySpec)
 		require.Less(t, bySpec, byID, name)
-		if name == "chrome" {
-			require.GreaterOrEqual(t, byID-bySpec, 1024, name)
-		}
 	}
 }

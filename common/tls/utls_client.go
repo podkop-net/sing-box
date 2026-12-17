@@ -458,8 +458,8 @@ var (
 
 func init() {
 	modernFingerprints := []utls.ClientHelloID{
-		utls.HelloChrome_Auto,
-		helloFirefox148,
+		helloChrome155,
+		helloFirefox162,
 		helloSafari26_3,
 	}
 	randomFingerprint = modernFingerprints[rand.Intn(len(modernFingerprints))]
@@ -482,11 +482,17 @@ func uTLSClientHelloID(name string) (utls.ClientHelloID, error) {
 	case "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk":
 		fallthrough
 	case "chrome", "":
-		return utls.HelloChrome_Auto, nil
+		return helloChrome155, nil
 	case "firefox":
-		return helloFirefox148, nil
+		return helloFirefox162, nil
 	case "edge":
+		// Edge 85, as Xray-core means fp=edge: 3 of the 18 working REALITY servers of the
+		// provider links tried on 2026-12-17, given with fp=edge, refused any hello with the
+		// X25519MLKEM768 key share (by the look of it an Xray-core too old for that share in
+		// front of a target that takes it); Edge 159 is edge159
 		return utls.HelloEdge_Auto, nil
+	case "edge159":
+		return helloEdge159, nil
 	case "safari":
 		return helloSafari26_3, nil
 	case "360":

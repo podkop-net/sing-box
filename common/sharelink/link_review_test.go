@@ -42,6 +42,13 @@ func TestFingerprints(t *testing.T) {
 	require.Nil(t, tlsOf(t, base+"&fp=unsafe").UTLS)
 	require.Equal(t, "chrome", tlsOf(t, "trojan://p@example.org:443").UTLS.Fingerprint)
 	require.Equal(t, "chrome", tlsOf(t, "vless://"+testUUID+"@example.org:443?security=REALITY&pbk=K").UTLS.Fingerprint)
+	// a name of this fork, with TLS and with REALITY, without a word
+	for _, link := range []string{base + "&fp=edge159", "vless://" + testUUID + "@example.org:443?security=reality&pbk=K&fp=Edge159"} {
+		outbound, warnings, err := Decode(link)
+		require.NoError(t, err, link)
+		require.Equal(t, "edge159", optionsOf[option.OutboundTLSOptionsContainer](t, outbound).TLS.UTLS.Fingerprint, link)
+		require.Empty(t, warnings, link)
+	}
 	// a name only Xray knows gives the fingerprint of the same browser, with a warning
 	for link, fingerprint := range map[string]string{
 		base + "&fp=hellochrome_131":  "chrome",
