@@ -201,3 +201,8 @@ replace github.com/sagernet/quic-go => github.com/podkop-net/quic-go v0.61.0-sin
 // the statistics of the current QUIC connection of a hysteria2 or tuic client; the datagrams it
 // receives in order; the port mapping of a realm left out of a build with podkop_slim
 replace github.com/sagernet/sing-quic => github.com/podkop-net/sing-quic v0.7.2-pdk.5
+
+// a private key for every classical key share of a ClientHello (Firefox completes the handshake
+// with a server that picks its P-256 share), the server's Certificate hashed as received (a server
+// that sends signed_certificate_timestamp before status_request is verified)
+replace github.com/metacubex/utls => github.com/podkop-net/utls v1.9.0-alpha.1-pdk.2

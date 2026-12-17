@@ -22,8 +22,12 @@ import (
 
 // The hellos whose keys are made another way than before complete a TLS 1.3 handshake with
 // the keys they announce, against the standard library's server: with the hybrid share, with
-// the X25519 share alone (for Firefox the key it shares with the hybrid one), and as the
-// fallback hello without X25519MLKEM768, built the way its callers build it.
+// the X25519 share alone (for Firefox the key it shares with the hybrid one), as the
+// fallback hello without X25519MLKEM768, built the way its callers build it, and with P-256.
+// Firefox sends a P-256 share of its own; uTLS kept the private key of the first classical
+// share only, and a server that picked the P-256 one failed the handshake ("tls: invalid
+// server key share") until podkop-net/utls v1.9.0-alpha.1-pdk.1. The others offer P-256
+// without a share and get to it through a HelloRetryRequest.
 func TestNewUClientHandshake(t *testing.T) {
 	certificate := handshakeCertificate(t)
 	for _, name := range []string{"chrome", "firefox", "safari", "edge"} {
@@ -37,6 +41,7 @@ func TestNewUClientHandshake(t *testing.T) {
 			{"hybrid", false, stdtls.X25519MLKEM768},
 			{"x25519", false, stdtls.X25519},
 			{"fallback", true, stdtls.X25519},
+			{"p256", false, stdtls.CurveP256},
 		} {
 			t.Run(name+"/"+test.label, func(t *testing.T) {
 				spec, err := utls.UTLSIdToSpec(id)
