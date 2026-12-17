@@ -79,7 +79,7 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chach
 	if err != nil {
 		return nil, err
 	}
-	err = fillGREASEECHKey(uConn.Extensions)
+	err = fillGREASEECHKey(uConn.Extensions, id.Client == helloFirefox162.Client)
 	if err != nil {
 		return nil, err
 	}
@@ -96,10 +96,25 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chach
 // makes it for its own GREASE. It is made after ApplyPreset, so what the preset draws (the
 // key shares, the random, the session ID, the order of Chrome's extensions) is drawn as
 // before.
-func fillGREASEECHKey(extensions []utls.TLSExtension) error {
+//
+// Firefox fills the field with random bytes (random: the hello of Firefox). An X25519 key is
+// a number below 2^255 written from the low byte: the top bit of its last byte is never set.
+// In the hellos recorded on 2026-12-17 that bit was set in 11 of 20 of Firefox 162.0.1 and
+// 148.0, in none of 37 of the Firefox hellos of uTLS (podkop-engine r33, Xray-core 26.11.9),
+// in none of 35 of Chrome 159 and Edge 159. Random bytes also spare the scalar
+// multiplication of a key pair (about 0.6 ms on a Filogic 820).
+func fillGREASEECHKey(extensions []utls.TLSExtension, random bool) error {
 	for _, extension := range extensions {
 		grease, isGREASE := extension.(*utls.GREASEEncryptedClientHelloExtension)
 		if !isGREASE || len(grease.EncapsulatedKey) > 0 {
+			continue
+		}
+		if random {
+			grease.EncapsulatedKey = make([]byte, 32)
+			_, err := rand.Read(grease.EncapsulatedKey)
+			if err != nil {
+				return err
+			}
 			continue
 		}
 		key, err := ecdh.X25519().GenerateKey(rand.Reader)

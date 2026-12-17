@@ -145,6 +145,34 @@ func TestGREASEECHKeyFilled(t *testing.T) {
 	}
 }
 
+// The GREASE ECH key of the hellos of Firefox is random bytes, as Firefox sends it; the one of
+// the Chrome family an X25519 key, as BoringSSL sends it. The top bit of the last byte tells
+// them apart: never set in an X25519 key, set in half of the random keys (all 64 keys of
+// firefox alike by chance: once in 2^63).
+func TestGREASEECHKeyOfFirefoxIsRandom(t *testing.T) {
+	for _, name := range []string{"firefox", "chrome", "edge159", "chrome_pq"} {
+		id, err := uTLSClientHelloID(name)
+		require.NoError(t, err, name)
+		var set int
+		for range 64 {
+			uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, id, false, false)
+			require.NoError(t, err, name)
+			grease, has := extensionOf[*utls.GREASEEncryptedClientHelloExtension](uConn)
+			require.True(t, has, "%s: no GREASE ECH extension", name)
+			require.Len(t, grease.EncapsulatedKey, 32, name)
+			if grease.EncapsulatedKey[31]&0x80 != 0 {
+				set++
+			}
+		}
+		if name == "firefox" {
+			require.NotZero(t, set, "%s: the key is an X25519 key", name)
+			require.NotEqual(t, 64, set, name)
+		} else {
+			require.Zero(t, set, "%s: the key is not an X25519 key", name)
+		}
+	}
+}
+
 // Firefox sends one X25519 key twice: in the X25519MLKEM768 key share and in the X25519 one.
 // uTLS makes it once from the mark in the specification.
 func TestFirefoxKeyShareReuse(t *testing.T) {
