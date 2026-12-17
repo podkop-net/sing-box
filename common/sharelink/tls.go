@@ -11,10 +11,11 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
-// The fingerprints sing-box knows by these names (common/tls/utls_client.go).
+// The fingerprints sing-box knows by these names (common/tls/utls_client.go); edge159 is a name
+// of this fork only (Edge 159, where edge is the Edge 85 Xray-core sends).
 var utlsNames = map[string]bool{
-	"chrome": true, "firefox": true, "edge": true, "safari": true, "360": true, "qq": true, "ios": true, "android": true,
-	"random": true, "randomized": true,
+	"chrome": true, "firefox": true, "edge": true, "edge159": true, "safari": true, "360": true, "qq": true, "ios": true,
+	"android": true, "random": true, "randomized": true,
 	"chrome_psk": true, "chrome_psk_shuffle": true, "chrome_padding_psk_shuffle": true, "chrome_pq": true, "chrome_pq_psk": true,
 }
 
