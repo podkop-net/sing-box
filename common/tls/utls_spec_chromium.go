@@ -5,6 +5,7 @@ package tls
 import (
 	"crypto/rand"
 	"encoding/binary"
+	mrand "math/rand/v2"
 
 	utls "github.com/metacubex/utls"
 )
@@ -149,7 +150,18 @@ func chromium155Spec(trustAnchors bool) (*utls.ClientHelloSpec, error) {
 	if trustAnchors {
 		extensions = append(extensions, trustAnchorsExtension(chrome155TrustAnchorIDs()))
 	}
-	extensions = append(extensions, utls.BoringGREASEECH(), &utls.UtlsGREASEExtension{})
+	// BoringSSL pads a ClientHello of 256 to 511 bytes to 512 (RFC 7685), with the padding
+	// extension after the last GREASE one (ssl_add_clienthello_tlsext). The hello of Chrome 155
+	// with its X25519MLKEM768 key share is three times as long, and uTLS writes no padding
+	// extension for it: that hello is byte for byte the one before. Without the key share (a
+	// candidate of the fingerprint fallback) edge159 came to 506 bytes with a name of 15 bytes
+	// and an ECH payload of 144 (1728 - 1222, the recording of 2026-12-17), a hello BoringSSL
+	// would have padded.
+	extensions = append(extensions, utls.BoringGREASEECH(), &utls.UtlsGREASEExtension{}, &utls.UtlsPaddingExtension{GetPaddingLen: utls.BoringPaddingStyle})
+	err = shuffleChromiumExtensions(extensions)
+	if err != nil {
+		return nil, err
+	}
 	return &utls.ClientHelloSpec{
 		CipherSuites: []uint16{
 			utls.GREASE_PLACEHOLDER,
@@ -170,6 +182,39 @@ func chromium155Spec(trustAnchors bool) (*utls.ClientHelloSpec, error) {
 			utls.TLS_RSA_WITH_AES_256_CBC_SHA,
 		},
 		CompressionMethods: []uint8{0x0},
-		Extensions:         utls.ShuffleChromeTLSExtensions(extensions),
+		Extensions:         extensions,
 	}, nil
+}
+
+// shuffleChromiumExtensions puts the extensions of a Chromium hello in an order drawn with
+// equal chances among all orders, as BoringSSL does (ssl_setup_extension_permutation, a
+// Fisher-Yates shuffle). What stays in its place is what uTLS keeps in place: the GREASE
+// extensions, the padding, pre_shared_key.
+//
+// utls.ShuffleChromeTLSExtensions keeps the same extensions in place but shuffles the whole
+// list and skips each swap that would move one of them. The orders it gives are not equally
+// likely: of the 17 extensions of the hello of Chrome 155 that move, the server name, which
+// the list holds first after the GREASE, stays first in 11.0% of the hellos against 5.9%, and
+// 1.89 of them stay where they were against 1.00 (a simulation of 300,000 draws). An observer
+// tells such a client from Chrome by its share of hellos with the server name first after
+// some hundreds of them.
+func shuffleChromiumExtensions(extensions []utls.TLSExtension) error {
+	var seed [32]byte
+	_, err := rand.Read(seed[:])
+	if err != nil {
+		return err
+	}
+	movable := make([]int, 0, len(extensions))
+	for index, extension := range extensions {
+		switch extension.(type) {
+		case *utls.UtlsGREASEExtension, *utls.UtlsPaddingExtension, utls.PreSharedKeyExtension:
+		default:
+			movable = append(movable, index)
+		}
+	}
+	mrand.New(mrand.NewChaCha8(seed)).Shuffle(len(movable), func(i, j int) {
+		a, b := movable[i], movable[j]
+		extensions[a], extensions[b] = extensions[b], extensions[a]
+	})
+	return nil
 }

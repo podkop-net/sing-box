@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net"
 	"runtime"
+	"slices"
 	"testing"
 	"testing/cryptotest"
 
@@ -215,6 +216,14 @@ func TestNewUClientWithoutMLKEM(t *testing.T) {
 		require.Equal(t, len(helloHead(t, name, old.HandshakeState.Hello.Raw)), len(helloHead(t, name, fromSpec)), name)
 		_, extensionsOld := parseHello(t, old.HandshakeState.Hello.Raw)
 		_, extensionsNew := parseHello(t, fromSpec)
+		// the padding of a hello of 256 to 511 bytes (edge159) goes by its length, which the
+		// payload of the GREASE ECH extension, drawn for each hello, changes
+		withoutPadding := func(extensions []helloExtension) []helloExtension {
+			return slices.DeleteFunc(extensions, func(extension helloExtension) bool {
+				return extension.kind == 0x0015
+			})
+		}
+		extensionsOld, extensionsNew = withoutPadding(extensionsOld), withoutPadding(extensionsNew)
 		require.Equal(t, len(extensionsOld), len(extensionsNew), name)
 		for i, extension := range extensionsOld {
 			require.Equal(t, extension.kind, extensionsNew[i].kind, "%s: extension %d", name, i)
