@@ -49,7 +49,19 @@ import (
 // the cost is one reconnection of what was open through the worse member. UDP loses nothing: the
 // next datagram makes a new flow through the choice.
 //
-// Both find the connections in the records of the box (common/trafficcontrol), when it keeps them.
+// The UDP of a member stopped getting through while its TCP works (closeUDPDown). The UDP test
+// (urltest_udp.go) passes over such a member in the choice for UDP, and its TCP stays: the member
+// keeps its URL test result, so closeSilent never looks at it. What is open through it for UDP would
+// stay there for as long as the device sends, the keepalive of a tunnel again (a WireGuard tunnel of
+// the rule's devices, the same as in issue #10, but on a server whose UDP is filtered and whose TCP
+// is not). The UDP connections open through the member that have received nothing since its test
+// began are closed, once for each failed test of it: at the first, and at each test of a round
+// that finds it still down. A connection that still receives stays: the test asks DNS servers, and
+// a member may fail it while UDP to other hosts gets through. Nothing is closed while the choice for
+// UDP is itself a member whose UDP is down (every outbound is so, and UDP follows the choice for
+// TCP): there is no better way for those connections to go.
+//
+// All three find the connections in the records of the box (common/trafficcontrol), when it keeps them.
 // It does with the Clash API, which podkop always has. They go by the chain of a connection: the
 // member the group took it through is the outbound right before the group in it. Matching by the
 // outbound a connection went out through would close those that other groups took through the same
@@ -57,10 +69,10 @@ import (
 // is the member of every rule that goes through it. It would also miss what went through a member
 // that is a group by its other servers.
 //
-// Both close only connections made by the router. The connections the box makes itself (DNS
+// All three close only connections made by the router. The connections the box makes itself (DNS
 // through the group, a detour) are closed at every change of the choice already, by the interrupt
 // group. A group that carries connections is not idle (loopCheck): its rounds go on, so that the
-// two changes are seen while only a lasting connection goes through it.
+// changes are seen while only a lasting connection goes through it.
 
 // closeSilent closes what is open through the members the group has left after they lost their
 // test result, and has received nothing since they stopped answering. Once for each time a member
@@ -92,6 +104,48 @@ func (g *URLTestGroup) closeSilent() {
 			// a close may wait: not under the lock of the selection
 			if closed := g.flows.CloseThrough(g.tag, []string{through}, "", failedAt.Add(-g.stalled.margin)); closed > 0 {
 				g.logger.Info("outbound ", through, " is down: closed ", closed, " connections through it that have received nothing since")
+			}
+		}()
+	}
+}
+
+// closeUDPDown closes the UDP connections open through the members whose UDP does not get through
+// while their TCP works, and that have received nothing since the test that found it began. Once
+// for each failed test of a member. Under updateAccess, after the selection, which has passed over
+// those members for UDP.
+func (g *URLTestGroup) closeUDPDown() {
+	if g.flows == nil || g.tag == "" || len(g.udpServers) == 0 {
+		return
+	}
+	selectedUDP := g.selectedOutboundUDP.Load()
+	if selectedUDP == nil || g.udpDown(group.RealTag(selectedUDP, N.NetworkUDP)) {
+		return
+	}
+	for _, member := range g.members {
+		if member == selectedUDP || !watchResponses(member) {
+			continue
+		}
+		tag := group.RealTag(member, N.NetworkUDP)
+		if tag == "" || !g.alive(tag) {
+			// a member down altogether is closeSilent's
+			continue
+		}
+		result, tested := g.history.LoadUDPResult(tag)
+		if !tested || result.Passed {
+			continue
+		}
+		state := g.state(tag)
+		if handled, done := state.udpClosed.load(); done && !result.At.After(handled) {
+			continue
+		}
+		state.udpClosed.store(result.At)
+		// the test ended at At, after its time limit without an answer: it began that much before
+		silentSince := result.At.Add(-g.udpTimeout)
+		through := member.Tag()
+		go func() {
+			// a close may wait: not under the lock of the selection
+			if closed := g.flows.CloseThrough(g.tag, []string{through}, N.NetworkUDP, silentSince); closed > 0 {
+				g.logger.Info("outbound ", through, ": UDP does not get through: closed ", closed, " UDP connections through it that have received nothing since")
 			}
 		}()
 	}

@@ -1080,6 +1080,7 @@ func (g *URLTestGroup) updateSelection() {
 	g.retryBlock()
 	g.closeUnanswered()
 	g.closeSilent()
+	g.closeUDPDown()
 	g.closeReturned()
 }
 

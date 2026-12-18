@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -494,4 +495,83 @@ func TestCarryingGroupIsNotIdle(t *testing.T) {
 	before = tests.Load()
 	time.Sleep(3 * interval)
 	require.Equal(t, before, tests.Load(), "rounds of an idle group")
+}
+
+// udpDownAt gives the member a failed UDP test that ended now, as a test of the group writes it,
+// and has the group select again.
+func udpDownAt(t *testing.T, group *URLTestGroup, tag string) {
+	t.Helper()
+	group.history.StoreUDPResult(tag, urltest.UDPResult{At: time.Now(), Passed: false})
+	settle(t, group)
+}
+
+// The UDP of a member stops getting through while its TCP works: the choice for UDP passes over
+// it, and what is open through it for UDP and has received nothing since its test began is
+// closed. A UDP connection that received while the test ran or after stays; so do its TCP
+// connections, the UDP connections of the member UDP goes to, and those another group took
+// through the same server. Before, the UDP verdict closed nothing: a tunnel open through the
+// member stayed on it for as long as its keepalive went on (chat 1836904).
+func TestCloseUDPDownSilentOnes(t *testing.T) {
+	stand := newUDPStand(t)
+	flows := watchTestFlows(stand.group)
+	var kept []trafficcontrol.Tracker
+	// to be closed: one that received before the test began, one that received nothing ever
+	receive(t, record(t, flows, N.NetworkUDP, testGroupTag, "a", "a"))
+	record(t, flows, N.NetworkUDP, testGroupTag, "a", "a")
+	tcp := record(t, flows, N.NetworkTCP, testGroupTag, "a", "a")
+	receive(t, tcp)
+	kept = append(kept, tcp,
+		record(t, flows, N.NetworkUDP, testGroupTag, "b", "b"),
+		record(t, flows, N.NetworkUDP, "other", "a", "a"))
+	// the test begins (udpTimeout before it ends: 300 ms here)
+	time.Sleep(stand.group.udpTimeout + 200*time.Millisecond)
+	during := record(t, flows, N.NetworkUDP, testGroupTag, "a", "a")
+	receive(t, during)
+	time.Sleep(stand.group.udpTimeout / 2)
+	active := record(t, flows, N.NetworkUDP, testGroupTag, "a", "a")
+	receive(t, active)
+	kept = append(kept, during, active)
+	udpDownAt(t, stand.group, "a")
+	tcpTag, udpTag := selectedTags(stand.group)
+	require.Equal(t, [2]string{"a", "b"}, [2]string{tcpTag, udpTag})
+	waitOpen(t, flows, kept, "the silent UDP connections of the member stay open, or others were closed")
+}
+
+// The look is made once for each failed test: a UDP connection that received while the first test
+// ran stays, and is closed by the next test that fails, when it has received nothing since.
+func TestCloseUDPDownAgainAtTheNextTest(t *testing.T) {
+	stand := newUDPStand(t)
+	flows := watchTestFlows(stand.group)
+	other := record(t, flows, N.NetworkUDP, testGroupTag, "b", "b")
+	conn := record(t, flows, N.NetworkUDP, testGroupTag, "a", "a")
+	receive(t, conn)
+	udpDownAt(t, stand.group, "a")
+	waitOpen(t, flows, []trafficcontrol.Tracker{other, conn}, "a UDP connection that received while the test ran was closed")
+	// a selection without a new test closes nothing more
+	time.Sleep(stand.group.udpTimeout + 200*time.Millisecond)
+	settle(t, stand.group)
+	time.Sleep(100 * time.Millisecond)
+	require.ElementsMatch(t, ids([]trafficcontrol.Tracker{other, conn}), openOnes(flows), "closed without a new test")
+	// the test of a round finds it still down
+	udpDownAt(t, stand.group, "a")
+	waitOpen(t, flows, []trafficcontrol.Tracker{other}, "the UDP connection silent since the first test stays open after the second")
+}
+
+// When the UDP of every outbound is down, UDP follows the choice for TCP: there is no better way,
+// and nothing is closed.
+func TestCloseUDPDownEverywhereKeeps(t *testing.T) {
+	stand := newUDPStand(t)
+	flows := watchTestFlows(stand.group)
+	open := []trafficcontrol.Tracker{
+		record(t, flows, N.NetworkUDP, testGroupTag, "a", "a"),
+		record(t, flows, N.NetworkUDP, testGroupTag, "b", "b"),
+	}
+	time.Sleep(stand.group.udpTimeout + 200*time.Millisecond)
+	stand.group.history.StoreUDPResult("a", urltest.UDPResult{At: time.Now(), Passed: false})
+	stand.group.history.StoreUDPResult("b", urltest.UDPResult{At: time.Now(), Passed: false})
+	settle(t, stand.group)
+	_, udpTag := selectedTags(stand.group)
+	require.Equal(t, "a", udpTag)
+	time.Sleep(100 * time.Millisecond)
+	require.ElementsMatch(t, ids(open), openOnes(flows), "a UDP connection was closed while there is no better way")
 }
