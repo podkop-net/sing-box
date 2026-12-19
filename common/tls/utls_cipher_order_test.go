@@ -12,14 +12,19 @@ import (
 	stdtls "crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
+	"io"
 	"math/big"
 	"net"
 	"testing"
 	"testing/cryptotest"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
 
 	utls "github.com/metacubex/utls"
 	"github.com/stretchr/testify/require"
@@ -160,30 +165,44 @@ func TestCipherOrderOption(t *testing.T) {
 	t.Cleanup(func() { hasAESGCMHardware = hardware })
 	for _, withHardware := range []bool{true, false} {
 		hasAESGCMHardware = withHardware
-		for order, expected := range map[string][2]bool{
-			// for TLS by the CPU; for REALITY the order of uTLS unless it is asked for
-			"": {!withHardware, false}, "auto": {!withHardware, false}, "aes_first": {false, false}, "chacha20_first": {true, true},
-		} {
-			forTLS, forReality, err := chachaFirstOf(order)
-			require.NoError(t, err, order)
-			require.Equal(t, expected, [2]bool{forTLS, forReality}, "%q with AES hardware %v", order, withHardware)
+		for _, fallback := range []bool{false, true} {
+			for order, expected := range map[string][2]bool{
+				// for TLS by the CPU; for REALITY by the CPU while the fallback is on (it goes on to
+				// firefox when an old server refuses ChaCha20-Poly1305), else the order of uTLS
+				"": {!withHardware, !withHardware && fallback}, "auto": {!withHardware, !withHardware && fallback},
+				"aes_first": {false, false}, "chacha20_first": {true, true},
+			} {
+				forTLS, forReality, err := chachaFirstOf(order, fallback)
+				require.NoError(t, err, order)
+				require.Equal(t, expected, [2]bool{forTLS, forReality}, "%q with AES hardware %v, fallback %v", order, withHardware, fallback)
+			}
 		}
 	}
-	_, _, err := chachaFirstOf("fastest")
+	_, _, err := chachaFirstOf("fastest", true)
 	require.ErrorContains(t, err, "unknown uTLS cipher order: fastest")
-	// what the client of a configuration is made with
+	// What the client of a configuration is made with: without the fallback, then with it. With
+	// the fallback on, a REALITY dial it does not follow (through a detour, say) keeps the order
+	// of a client without it: the candidates carry the order of the dials it follows
+	// (TestUTLSFallbackCandidatesWithoutAES).
 	hasAESGCMHardware = false
-	for order, expected := range map[string][2]bool{"": {true, false}, "aes_first": {false, false}, "chacha20_first": {true, true}} {
-		config, err := NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
-			Enabled: true,
-			UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome", CipherOrder: order},
-		})
-		require.NoError(t, err, order)
-		client := config.(*UTLSClientConfig)
-		require.Equal(t, expected, [2]bool{client.chachaFirst, client.chachaFirstReality}, order)
-		clone := client.Clone().(*UTLSClientConfig)
-		require.Equal(t, expected, [2]bool{clone.chachaFirst, clone.chachaFirstReality}, "the clone, %q", order)
+	setFallback(t, false)
+	clients := func(expectations map[string][2]bool) {
+		t.Helper()
+		for order, expected := range expectations {
+			config, err := NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
+				Enabled: true,
+				UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome", CipherOrder: order},
+			})
+			require.NoError(t, err, order)
+			client := config.(*UTLSClientConfig)
+			require.Equal(t, expected, [2]bool{client.chachaFirst, client.chachaFirstReality}, order)
+			clone := client.Clone().(*UTLSClientConfig)
+			require.Equal(t, expected, [2]bool{clone.chachaFirst, clone.chachaFirstReality}, "the clone, %q", order)
+		}
 	}
+	clients(map[string][2]bool{"": {true, false}, "auto": {true, false}, "aes_first": {false, false}, "chacha20_first": {true, true}})
+	setFallback(t, true)
+	clients(map[string][2]bool{"": {true, false}, "auto": {true, false}, "aes_first": {false, false}, "chacha20_first": {true, true}})
 	_, err = NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
 		Enabled: true,
 		UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome", CipherOrder: "fastest"},
@@ -287,4 +306,106 @@ func cipherOrderCertificate(t *testing.T, withRSA bool) stdtls.Certificate {
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	return stdtls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// helloTarget is an outbound a detour leads to: each connection it gives is one end of a
+// pipe, whose other end reads the ClientHello the dial sends and closes.
+type helloTarget struct {
+	adapter.Outbound
+	hellos chan []byte
+}
+
+func (o helloTarget) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		var header [5]byte
+		_, err := io.ReadFull(server, header[:])
+		if err != nil {
+			return
+		}
+		record := make([]byte, binary.BigEndian.Uint16(header[3:]))
+		_, err = io.ReadFull(server, record)
+		if err != nil {
+			return
+		}
+		select {
+		case o.hellos <- record:
+		default:
+		}
+	}()
+	return client, nil
+}
+
+// helloDirectTarget is what a detour takes for a direct outbound.
+type helloDirectTarget struct {
+	helloTarget
+}
+
+func (o helloDirectTarget) IsEmpty() bool {
+	return false
+}
+
+// firstSuite is the first cipher suite of a Client Hello, GREASE left out.
+func firstSuite(t *testing.T, hello []byte) uint16 {
+	t.Helper()
+	suites, _ := parseHello(t, hello)
+	for _, suite := range suites {
+		if !isGREASE(suite) {
+			return suite
+		}
+	}
+	t.Fatal("no cipher suite")
+	return 0
+}
+
+// A REALITY dial through a detour to a proxy outbound is one the fingerprint fallback does not
+// follow: under auto it sends the hello of a client without the fallback, AES-GCM first, which
+// every server takes, also on a CPU without AES hardware; chacha20_first sends
+// ChaCha20-Poly1305 first there too, as asked. A dial through a detour to a direct outbound is
+// followed by the fallback and sends its first candidate, ChaCha20-Poly1305 first.
+func TestRealityOrderThroughDetour(t *testing.T) {
+	hardware := hasAESGCMHardware
+	t.Cleanup(func() { hasAESGCMHardware = hardware })
+	hasAESGCMHardware = false
+	setFallback(t, true)
+	quietLog(t)
+	destination := M.ParseSocksaddrHostPort("192.0.2.1", 443)
+	for _, testCase := range []struct {
+		fingerprint, order string
+		throughProxy       uint16
+	}{
+		{"chrome", "", 0x1301},
+		{"edge", "", 0x1301},
+		{"edge159", "auto", 0x1301},
+		{"chrome", "chacha20_first", 0x1303},
+		{"edge", "chacha20_first", 0x1303},
+	} {
+		name := testCase.fingerprint + " " + testCase.order
+		logger, _ := newWarnLogger(t)
+		options := realityOptionsForTest(testCase.fingerprint, true)
+		options.UTLS.CipherOrder = testCase.order
+		config, err := NewClient(context.Background(), logger, "192.0.2.1", options)
+		require.NoError(t, err, name)
+		proxy := helloTarget{hellos: make(chan []byte, 1)}
+		direct := helloDirectTarget{helloTarget{hellos: make(chan []byte, 1)}}
+		outbounds := detourOutbounds{outbounds: map[string]adapter.Outbound{"proxy": proxy, "direct": direct}}
+		for detour, target := range map[string]helloTarget{"proxy": proxy, "direct": direct.helloTarget} {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err = NewDialer(dialer.NewDetour(outbounds, detour, false), config).DialTLSContext(ctx, destination)
+			cancel()
+			require.Error(t, err, name)
+			var hello []byte
+			select {
+			case hello = <-target.hellos:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s through %s: no ClientHello", name, detour)
+			}
+			expected := testCase.throughProxy
+			if detour == "direct" {
+				expected = 0x1303
+			}
+			require.Equal(t, expected, firstSuite(t, hello), "%s through %s", name, detour)
+		}
+	}
 }

@@ -16,8 +16,8 @@ import (
 // The values of utls.cipher_order: how a fingerprint of the Chrome family orders its
 // cipher suites.
 const (
-	// the empty value too: by the CPU, as the browser; with REALITY the order of uTLS (see
-	// chachaFirstOf)
+	// the empty value too: by the CPU, as the browser; with REALITY only while the
+	// fingerprint fallback is on (see chachaFirstOf)
 	cipherOrderAuto        = "auto"
 	cipherOrderAESFirst    = "aes_first"
 	cipherOrderChaChaFirst = "chacha20_first"
@@ -35,19 +35,28 @@ var hasAESGCMHardware = cpu.X86.HasAES && cpu.X86.HasPCLMULQDQ && cpu.X86.HasSSE
 
 // chachaFirstOf reads utls.cipher_order: whether a fingerprint of the Chrome family is the
 // one the browser sends on a CPU without AES hardware, for a TLS connection and for a
-// REALITY one.
+// REALITY one. fallback: the fingerprint fallback follows the dial, which then sends the
+// hellos of its candidates (newUTLSFallback); a dial it does not follow, through a detour to
+// a proxy outbound say, has nothing to go on to although the fallback is on.
 //
-// By the CPU (auto) it is so for TLS only. With REALITY the cipher is the one the target
-// site takes of the hello, and the REALITY server has to go on with it: the servers of
-// Xray-core 25.4.30 and older refuse the connection when the target took
-// ChaCha20-Poly1305 ("processed invalid connection"; the gate of podkop-engine: chrome and
-// edge with ChaCha20 first failed against 24.11.21 and 25.4.30 with a target that goes by
-// the order of the client, and passed against 25.5.16 and later). A hello that fails
-// against servers that work today is no default; chacha20_first asks for it outright.
-func chachaFirstOf(order string) (forTLS bool, forReality bool, err error) {
+// By the CPU (auto) it is so for TLS, and for REALITY when the fallback follows the dial.
+// With REALITY the cipher is the one the target site takes of the hello, and the REALITY
+// server has to go on with it: the servers of Xray-core 25.4.30 and older refuse the connection
+// when the target took ChaCha20-Poly1305 ("processed invalid connection"; the gate of
+// podkop-engine: chrome and edge with ChaCha20 first failed against 24.11.21 and 25.4.30
+// with a target that goes by the order of the client, and passed against 25.5.16 and
+// later). The fallback goes on to the hello such a server takes, the configured fingerprint
+// AES-GCM first (newUTLSFallback); without the fallback a refused hello stays refused, and a
+// hello that fails against servers that work today is no default. chacha20_first asks for it
+// outright.
+//
+// What it gives: on an MT7621 (MIPS, no AES instructions) a REALITY download without flow
+// came to 2.85 MB/s with ChaCha20-Poly1305 against 1.84 with AES-128-GCM, and the engine
+// spent 469 s of CPU per GB against 714 (T7, 2026-12-19; XHTTP: 2.73 against 1.88 MB/s).
+func chachaFirstOf(order string, fallback bool) (forTLS bool, forReality bool, err error) {
 	switch order {
 	case "", cipherOrderAuto:
-		return !hasAESGCMHardware, false, nil
+		return !hasAESGCMHardware, !hasAESGCMHardware && fallback, nil
 	case cipherOrderAESFirst:
 		return false, false, nil
 	case cipherOrderChaChaFirst:

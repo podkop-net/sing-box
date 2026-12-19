@@ -37,7 +37,8 @@ type UTLSClientConfig struct {
 	handshakeTimeout time.Duration
 	id               utls.ClientHelloID
 	// a Chrome-family fingerprint as on a CPU without AES hardware: for a TLS connection of
-	// this client, and for a REALITY one made with it (chachaFirstOf)
+	// this client, and for a REALITY one made with it that the fingerprint fallback does not
+	// follow (chachaFirstOf); the candidates of the fallback carry their own order
 	chachaFirst           bool
 	chachaFirstReality    bool
 	fragment              bool
@@ -395,10 +396,19 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 	if err != nil {
 		return nil, err
 	}
-	chachaFirst, chachaFirstReality, err := chachaFirstOf(options.UTLS.CipherOrder)
+	// The order of a REALITY hello is decided by the dial, not by the option of the fallback
+	// alone: a dial the fallback follows sends the hellos of its candidates, which end with
+	// one AES-GCM first for the servers that refuse ChaCha20-Poly1305. A dial it does not
+	// follow (through a detour to a proxy outbound, a configuration wrapped for kernel TLS,
+	// the credentials of gRPC; hello_watch.go) has nothing to go on to: it sends the hello of
+	// a client without the fallback. Against a server of Xray-core v25.4.30 or older, with
+	// fp=edge through a detour, the hello with ChaCha20-Poly1305 first got no connection,
+	// that of r33 did (lab/rperf/cc, 2026-12-21).
+	chachaFirst, chachaFirstReality, err := chachaFirstOf(options.UTLS.CipherOrder, false)
 	if err != nil {
 		return nil, err
 	}
+	_, chachaFirstRealityFallback, _ := chachaFirstOf(options.UTLS.CipherOrder, true)
 	var config Config = &UTLSClientConfig{
 		ctx:                   ctx,
 		config:                &tlsConfig,
@@ -415,7 +425,7 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 		recordFragment:        options.RecordFragment,
 		spoof:                 spoof,
 		spoofMethod:           spoofMethod,
-		fallback:              newUTLSFallback(ctx, logger, options.UTLS.Fingerprint, id, options.Reality != nil && options.Reality.Enabled, spoof != ""),
+		fallback:              newUTLSFallback(ctx, logger, options.UTLS.Fingerprint, id, options.Reality != nil && options.Reality.Enabled, spoof != "", chachaFirstRealityFallback),
 	}
 	config.SetServerName(serverName)
 	if options.ECH != nil && options.ECH.Enabled {
