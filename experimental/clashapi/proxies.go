@@ -3,6 +3,7 @@ package clashapi
 import (
 	"context"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -234,6 +235,33 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	render.NoContent(w, r)
 }
 
+// urlTestLinks is a URL test group that tells the URLs of its tests (podkop-engine: the group of
+// protocol/group/urltestgroup).
+type urlTestLinks interface {
+	adapter.URLTestGroup
+	TestLinks() []string
+}
+
+// testedWith is whether a URL test group that holds the outbound tag, itself or through a group
+// in it, tests with link (podkop-engine). A delay test with an http:// URL is tested with the
+// default URL of the engine instead (upstream 9d32fc9bd): a dashboard asks with a plain-HTTP
+// default of its own. A URL the configuration gives a group is no such default, and a test of
+// one of its members with another URL measures what the group never asks for: a server that
+// reaches the group's site and not the default one was told down, and the group, which takes
+// the result of a test by hand, left it.
+func testedWith(outboundManager adapter.OutboundManager, tag string, link string) bool {
+	for _, detour := range outboundManager.Outbounds() {
+		urlTestGroup, isURLTestGroup := detour.(urlTestLinks)
+		if !isURLTestGroup || !slices.Contains(urlTestGroup.TestLinks(), link) {
+			continue
+		}
+		if groupContains(outboundManager, urlTestGroup, tag, map[string]bool{detour.Tag(): true}) {
+			return true
+		}
+	}
+	return false
+}
+
 func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
 	for _, memberTag := range outboundGroup.All() {
 		if memberTag == tag {
@@ -261,8 +289,9 @@ func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapte
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
+		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
 		url := query.Get("url")
-		if strings.HasPrefix(url, "http://") {
+		if strings.HasPrefix(url, "http://") && !testedWith(server.outbound, proxy.Tag(), url) {
 			url = ""
 		}
 		timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 16)
@@ -272,7 +301,6 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
 		defer cancel()
 
