@@ -180,6 +180,12 @@ func (s *URLTest) Now() string {
 	return ""
 }
 
+// TestLinks are the URLs the tests of the group take (podkop-engine): the Clash API keeps one of
+// them that a delay test of a member names, an http:// one too.
+func (s *URLTest) TestLinks() []string {
+	return slices.Clone(s.links)
+}
+
 // All lists the outbounds, then the fallbacks.
 func (s *URLTest) All() []string {
 	return s.all
