@@ -32,10 +32,12 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	F "github.com/sagernet/sing/common/format"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
+	utls "github.com/metacubex/utls"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/cryptobyte"
@@ -67,9 +69,10 @@ var (
 
 // realityHandshake is what a realityAgeServer met on one connection.
 type realityHandshake struct {
-	// the first cipher suite of the Client Hello but GREASE, and whether it has an X25519MLKEM768
-	// key share
+	// the first cipher suite of the Client Hello but GREASE, whether there was one of GREASE (Chrome,
+	// Edge and Safari send it, Firefox does not), and whether it has an X25519MLKEM768 key share
 	first  uint16
+	grease bool
 	hybrid bool
 	// it was one of the server's clients, and the suite of the connection
 	accepted bool
@@ -214,7 +217,7 @@ func (s *realityAgeServer) serve(conn net.Conn) {
 	s.refuse = max(s.refuse-1, 0)
 	s.pending++
 	s.begun++
-	met := realityHandshake{first: hello.suites[0], hybrid: hello.hybrid != nil, order: s.begun}
+	met := realityHandshake{first: hello.suites[0], grease: hello.grease, hybrid: hello.hybrid != nil, order: s.begun}
 	s.access.Unlock()
 	authKey := hello.open(s.key, age.openBySuites && !hello.aesFirst())
 	known := !closed && authKey != nil && !(age.wantsHybridShare && hello.hybrid == nil)
@@ -265,8 +268,9 @@ type realityHelloMessage struct {
 	raw       []byte
 	random    []byte
 	sessionID []byte
-	// without GREASE
+	// without GREASE, and whether there was any
 	suites []uint16
+	grease bool
 	// the key shares, nil when there is none
 	x25519 []byte
 	hybrid []byte
@@ -292,7 +296,9 @@ func readRealityHello(raw []byte) (hello realityHelloMessage, read bool) {
 		if !suites.ReadUint16(&suite) {
 			return
 		}
-		if !isGREASE(suite) {
+		if isGREASE(suite) {
+			hello.grease = true
+		} else {
 			hello.suites = append(hello.suites, suite)
 		}
 	}
@@ -452,13 +458,15 @@ func setAESHardware(t *testing.T, present bool) {
 	t.Cleanup(func() { hasAESGCMHardware = hardware })
 }
 
-// On a CPU without AES hardware a client gets to the REALITY servers of every age, and with
+// A client gets to the REALITY servers of every age, and on a CPU without AES hardware with
 // ChaCha20-Poly1305 whatever fingerprint with such a hello it has: the first connection finds the
-// hello the server takes, the next ones begin with it. With the fallback off, or through another
-// outbound, a client without a search has the hello as configured alone: what it does not get to
-// then, a server that does not serve its key share or wants one it has not, it did not before.
+// hello the server takes, the next ones begin with it. The first hello is the browser's own, with the
+// X25519MLKEM768 key share where it has one, but for safari and randomized: a server of today takes it
+// at once.
+// With the fallback off, or through another outbound, a client without a search has the hello as
+// configured alone: what it does not get to then, a server that does not serve its key share or wants
+// one it has not, it did not before.
 func TestRealityServersOfEveryAge(t *testing.T) {
-	withoutAESHardware(t)
 	quietLog(t)
 	const (
 		chacha = stdtls.TLS_CHACHA20_POLY1305_SHA256
@@ -473,7 +481,8 @@ func TestRealityServersOfEveryAge(t *testing.T) {
 		handshakes [4]int
 		hybrid     [4]int
 		// the suite the servers take
-		suites [4]uint16
+		suites      [4]uint16
+		aesHardware bool
 	}
 	var (
 		withFallback = realityMode{name: "fallback", fallback: true}
@@ -482,27 +491,45 @@ func TestRealityServersOfEveryAge(t *testing.T) {
 		withoutProxy = realityMode{name: "no fallback, through a proxy", tunnel: true}
 		allChaCha    = [4]uint16{chacha, chacha, chacha, chacha}
 		allAES       = [4]uint16{aes, aes, aes, aes}
-		browsers     = []string{"chrome", "firefox", "edge159", "random", "randomized"}
+		browsers     = []string{"chrome", "firefox", "edge159", "random"}
+		any          = append([]string{"randomized"}, browsers...)
+		// what a fingerprint has with the key share: the fallback makes no search with AES hardware
+		// but where the option asks for it
+		withKeyShare = append([]string{"safari"}, browsers...)
 	)
+	// one that has drawn Safari begins as safari (TestRealitySafariBurst)
+	drawRandom(t, helloChrome155)
 	for _, expected := range []expectation{
-		{withFallback, browsers, [4]int{1, 3, 1, 2}, [4]int{1, 3, 1, 2}, allChaCha},
-		{withFallback, []string{"edge"}, [4]int{1, 2, 1, 3}, [4]int{1, 2, 1, 3}, allChaCha},
+		{withFallback, browsers, [4]int{1, 2, 1, 1}, [4]int{3, 2, 1, 1}, allChaCha, false},
+		{withFallback, []string{"randomized"}, [4]int{1, 3, 1, 2}, [4]int{1, 3, 1, 2}, allChaCha, false},
+		{withFallback, []string{"edge"}, [4]int{1, 2, 1, 3}, [4]int{1, 2, 1, 3}, allChaCha, false},
 		// one order on every CPU; firefox is what it goes on to
-		{withFallback, []string{"safari", "ios"}, [4]int{1, 1, 1, 2}, [4]int{1, 1, 1, 2}, [4]uint16{aes, aes, aes, chacha}},
-		{throughProxy, browsers, [4]int{1, 3, 1, 2}, [4]int{1, 3, 1, 2}, allChaCha},
-		{throughProxy, []string{"edge"}, [4]int{1, 2, 1, 3}, [4]int{1, 2, 1, 3}, allChaCha},
-		{throughProxy, []string{"safari"}, [4]int{1, 1, 1, 1}, [4]int{0, 0, 1, 1}, allAES},
-		{withoutIt, browsers, [4]int{1, 2, 1, 1}, [4]int{0, 0, 1, 1}, allChaCha},
-		{withoutIt, []string{"edge"}, [4]int{1, 2, 1, 0}, [4]int{1, 2, 1, 0}, allChaCha},
-		{withoutIt, []string{"safari"}, [4]int{1, 1, 1, 1}, [4]int{0, 0, 1, 1}, allAES},
-		{withoutIt, []string{"ios"}, [4]int{1, 1, 1, 0}, [4]int{1, 1, 1, 0}, allAES},
-		{withoutProxy, browsers, [4]int{1, 2, 1, 1}, [4]int{0, 0, 1, 1}, allChaCha},
-		{withoutProxy, []string{"edge"}, [4]int{1, 2, 1, 0}, [4]int{1, 2, 1, 0}, allChaCha},
+		{withFallback, []string{"safari", "ios"}, [4]int{1, 1, 1, 2}, [4]int{1, 1, 1, 2}, [4]uint16{aes, aes, aes, chacha}, false},
+		{throughProxy, browsers, [4]int{1, 2, 1, 1}, [4]int{3, 2, 1, 1}, allChaCha, false},
+		{throughProxy, []string{"randomized"}, [4]int{1, 3, 1, 2}, [4]int{1, 3, 1, 2}, allChaCha, false},
+		{throughProxy, []string{"edge"}, [4]int{1, 2, 1, 3}, [4]int{1, 2, 1, 3}, allChaCha, false},
+		{throughProxy, []string{"safari"}, [4]int{1, 1, 1, 1}, [4]int{0, 0, 1, 1}, allAES, false},
+		{withoutIt, any, [4]int{1, 2, 1, 1}, [4]int{0, 0, 1, 1}, allChaCha, false},
+		{withoutIt, []string{"edge"}, [4]int{1, 2, 1, 0}, [4]int{1, 2, 1, 0}, allChaCha, false},
+		{withoutIt, []string{"safari"}, [4]int{1, 1, 1, 1}, [4]int{0, 0, 1, 1}, allAES, false},
+		{withoutIt, []string{"ios"}, [4]int{1, 1, 1, 0}, [4]int{1, 1, 1, 0}, allAES, false},
+		{withoutProxy, any, [4]int{1, 2, 1, 1}, [4]int{0, 0, 1, 1}, allChaCha, false},
+		{withoutProxy, []string{"edge"}, [4]int{1, 2, 1, 0}, [4]int{1, 2, 1, 0}, allChaCha, false},
+
+		{withFallback, browsers, [4]int{1, 1, 1, 1}, [4]int{2, 2, 1, 1}, allAES, true},
+		{withFallback, []string{"safari", "edge", "ios"}, [4]int{1, 1, 1, 2}, [4]int{1, 1, 1, 2}, allAES, true},
+		{throughProxy, withKeyShare, [4]int{1, 1, 1, 1}, [4]int{0, 0, 1, 1}, allAES, true},
+		{withoutIt, withKeyShare, [4]int{1, 1, 1, 1}, [4]int{0, 0, 1, 1}, allAES, true},
+		{withoutIt, []string{"edge", "ios"}, [4]int{1, 1, 1, 0}, [4]int{1, 1, 1, 0}, allAES, true},
 	} {
+		setAESHardware(t, expected.aesHardware)
 		for _, fingerprint := range expected.fingerprints {
 			for _, hybridTarget := range []bool{false, true} {
 				for index, age := range ages {
 					name := fingerprint + ", " + expected.mode.name + ", " + age.name
+					if expected.aesHardware {
+						name += ", AES hardware"
+					}
 					handshakes := expected.handshakes[index]
 					if hybridTarget {
 						name += ", X25519MLKEM768 target"
@@ -522,6 +549,9 @@ func TestRealityServersOfEveryAge(t *testing.T) {
 						require.Equal(t, expected.suites[index], suite, stdtls.CipherSuiteName(suite))
 						met := server.settle(t, handshakes)
 						require.Len(t, met, handshakes)
+						small := slices.Contains([]string{"edge", "ios"}, fingerprint) || fingerprint == "randomized" && expected.mode.fallback ||
+							fingerprint == "safari" && expected.mode == withFallback
+						require.Equal(t, !small, met[0].hybrid, "the first hello")
 						for number, handshake := range met {
 							require.Equal(t, number == handshakes-1, handshake.accepted, number)
 						}
@@ -532,6 +562,131 @@ func TestRealityServersOfEveryAge(t *testing.T) {
 						require.Len(t, server.settle(t, 1), 1)
 					})
 				}
+			}
+		}
+	}
+}
+
+// drawRandom makes random the fingerprint of an ID, where ChaCha20-Poly1305 does not come first.
+func drawRandom(t *testing.T, id utls.ClientHelloID) {
+	previous := randomFingerprint
+	randomFingerprint = id
+	t.Cleanup(func() { randomFingerprint = previous })
+}
+
+// The hello of Safari 26.3 with its X25519MLKEM768 key share froze a server in every burst through a
+// line with a DPI (utlsKeyShareFirst). With the fallback on, a burst of a client of safari, or of a random
+// that has drawn it, gets to a server of every age and does not send that hello once. With the fallback
+// off nobody asked for another one, and it is what the client sends.
+func TestRealitySafariBurst(t *testing.T) {
+	quietLog(t)
+	drawRandom(t, helloSafari26_3)
+	const burst = 16
+	for _, test := range []struct {
+		fingerprint string
+		aesHardware bool
+	}{
+		{"safari", true},
+		{"safari", false},
+		// without AES hardware random does not draw Safari
+		{"random", true},
+	} {
+		setAESHardware(t, test.aesHardware)
+		for _, fallback := range []bool{true, false} {
+			for _, age := range []realityAge{reality1_8_1, reality25_4_30, reality26_7_28, reality26_11_9} {
+				for _, hybridTarget := range []bool{false, true} {
+					if !fallback && hybridTarget && age.noHybridTarget {
+						// the server does not take the one hello of the client
+						continue
+					}
+					name := F.ToString(test.fingerprint, ", AES hardware ", test.aesHardware, ", fallback ", fallback, ", ", age.name, ", X25519MLKEM768 target ", hybridTarget)
+					t.Run(name, func(t *testing.T) {
+						server := newRealityAgeServer(t, age, hybridTarget)
+						client := server.newDialer(t, context.Background(), test.fingerprint, realityMode{fallback: fallback})
+						met, full := server.burst(t, client, burst)
+						if fallback {
+							require.Zero(t, full, "of %d hellos", len(met))
+						} else {
+							require.Equal(t, burst, full)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// burst makes so many connections at once, all of which get through. It returns the handshakes of the
+// server, and how many of the hellos had GREASE and the X25519MLKEM768 key share: that of Safari, where
+// the client has no other with both.
+func (s *realityAgeServer) burst(t *testing.T, client Dialer, count int) (met []realityHandshake, full int) {
+	t.Helper()
+	results := make(chan error, count)
+	for range count {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			conn, err := client.DialTLSContext(ctx, s.address())
+			if err == nil {
+				conn.Close()
+			}
+			results <- err
+		}()
+	}
+	for range count {
+		require.NoError(t, <-results)
+	}
+	met = s.settle(t, count)
+	for _, handshake := range met {
+		if handshake.grease && handshake.hybrid {
+			full++
+		}
+	}
+	return
+}
+
+// random draws a browser at every start of the program, and the cache file outlives the start. What one
+// start keeps for the full hello of Chrome or Firefox has the name that Safari's has in the next: a start
+// that has drawn Safari does not begin with it. One that has drawn Chrome or Firefox goes on with it.
+func TestRandomDrawnAnew(t *testing.T) {
+	quietLog(t)
+	setAESHardware(t, true)
+	setFallback(t, true)
+	const burst = 16
+	for _, reality := range []bool{true, false} {
+		for _, age := range []realityAge{reality26_7_28, reality26_11_9} {
+			for before, first := range map[string]utls.ClientHelloID{"Chrome": helloChrome155, "Firefox": helloFirefox162} {
+				t.Run(F.ToString("REALITY ", reality, ", ", age.name, ", ", before, " first"), func(t *testing.T) {
+					server := newRealityAgeServer(t, age, false)
+					options := server.options("random")
+					if !reality {
+						// the target alone
+						server.become(age, true)
+						options.Reality = nil
+					}
+					cache := &choiceCache{choices: make(map[string]choiceEntry)}
+					ctx := service.ContextWith[adapter.CacheFile](context.Background(), adapter.CacheFile(cache))
+					start := func(drawn utls.ClientHelloID) Dialer {
+						drawRandom(t, drawn)
+						config, err := NewClient(ctx, log.NewNOPFactory().NewLogger(""), "example.org", options)
+						require.NoError(t, err)
+						return NewDialer(N.SystemDialer, config)
+					}
+					_, err := dialReality(t, start(first), server.address())
+					require.NoError(t, err)
+					require.True(t, server.settle(t, 1)[0].hybrid)
+					cache.wait(t, "random")
+
+					met, _ := server.burst(t, start(helloChrome155), burst)
+					require.Len(t, met, burst)
+					for _, handshake := range met {
+						require.True(t, handshake.hybrid && handshake.grease)
+					}
+					cache.wait(t, "random")
+
+					met, full := server.burst(t, start(helloSafari26_3), burst)
+					require.Zero(t, full, "of %d hellos", len(met))
+				})
 			}
 		}
 	}
@@ -568,11 +723,6 @@ func TestRealityServerReplaced(t *testing.T) {
 						require.NoError(t, err)
 						server.become(after, false)
 						last, err := dialReality(t, client, server.address())
-						if fingerprint == "safari" && !test.aesHardware && before.wantsHybridShare && after.closesHybrid {
-							// three of its four hellos have the key share, and the one in use is tried twice
-							require.Error(t, err)
-							last, err = dialReality(t, client, server.address())
-						}
 						require.NoError(t, err)
 
 						server.become(after, true)
@@ -599,6 +749,68 @@ func TestRealityServerReplaced(t *testing.T) {
 						require.LessOrEqual(t, len(server.settle(t, 1)), 2)
 					})
 				}
+			}
+		}
+	}
+}
+
+// The target of a server of up to Xray-core v25.4.30 begins to take X25519MLKEM768 while a client uses
+// the hello with that key share, which such a server does not serve from then on: the first dial
+// after it finds the hello without, the next one tries the first again, and the ones after that make
+// one handshake each, also those of a restarted client.
+func TestRealityTargetTakesTheKeyShare(t *testing.T) {
+	quietLog(t)
+	// Safari begins without the key share
+	drawRandom(t, helloChrome155)
+	for _, test := range []struct {
+		mode        realityMode
+		aesHardware bool
+	}{
+		{realityMode{name: "fallback", fallback: true}, false},
+		{realityMode{name: "through a proxy", fallback: true, tunnel: true}, false},
+		{realityMode{name: "fallback, AES hardware", fallback: true}, true},
+	} {
+		setAESHardware(t, test.aesHardware)
+		for _, fingerprint := range []string{"chrome", "firefox", "edge159", "random"} {
+			for _, age := range []realityAge{reality1_8_1, reality25_4_30} {
+				if !test.aesHardware && age.openBySuites {
+					// it has the hello without the key share all along: with ChaCha20-Poly1305 first
+					// it takes no other
+					continue
+				}
+				t.Run(test.mode.name+", "+fingerprint+", "+age.name, func(t *testing.T) {
+					server := newRealityAgeServer(t, age, false)
+					cache := &choiceCache{choices: make(map[string]choiceEntry)}
+					ctx := service.ContextWith[adapter.CacheFile](context.Background(), adapter.CacheFile(cache))
+					client := server.newDialer(t, ctx, fingerprint, test.mode)
+					dial := func(handshakes int, hybrid bool) {
+						t.Helper()
+						_, err := dialReality(t, client, server.address())
+						require.NoError(t, err)
+						met := server.settle(t, 1)
+						if handshakes > 0 {
+							require.Len(t, met, handshakes)
+						}
+						require.Equal(t, hybrid, met[len(met)-1].hybrid)
+					}
+					dial(0, true)
+					dial(1, true)
+					server.access.Lock()
+					server.hybridTarget = true
+					server.access.Unlock()
+					dial(0, false)
+					dial(0, false)
+					for range 3 {
+						dial(1, false)
+					}
+					config := client.(*defaultDialer).config
+					fallback := newDialOf(config).(*utlsFallbackDial).fallback
+					cache.wait(t, fallback.choiceName(fallback.paths[0].position))
+					client = server.newDialer(t, ctx, fingerprint, test.mode)
+					for range 2 {
+						dial(1, false)
+					}
+				})
 			}
 		}
 	}
@@ -820,7 +1032,7 @@ func TestRealityWayBackIsNoChoice(t *testing.T) {
 					}
 					sealed := fingerprint + sealedWithChaCha
 					if mode.fallback && fingerprint != "edge" {
-						sealed = fingerprint + " without X25519MLKEM768" + sealedWithChaCha
+						sealed = fingerprint + " without X25519MLKEM768" + sealedWithChaCha + " after " + fingerprint + " (ChaCha20-Poly1305 first)"
 					}
 					cache.wait(t, sealed)
 
@@ -837,9 +1049,9 @@ func TestRealityWayBackIsNoChoice(t *testing.T) {
 }
 
 // One refused handshake does not end on a hello the server closes the connection for. A server of
-// before v1.8.4 behind a target that takes X25519MLKEM768 does so with the key share, which is the
-// next of the list or the one after it: the dial that met the refusal goes on, and the next one has
-// what worked before.
+// before v1.8.4 behind a target that takes X25519MLKEM768 does so with the key share, which the dial
+// that meets the refusal comes to in some lists, and the next one, which tries those before what it
+// got through with again, in the others: both go on, and the one after them has what worked before.
 func TestRealityClosedHelloIsLeft(t *testing.T) {
 	withoutAESHardware(t)
 	quietLog(t)
@@ -856,7 +1068,10 @@ func TestRealityClosedHelloIsLeft(t *testing.T) {
 				server.access.Unlock()
 				_, err = dialReality(t, client, server.address())
 				require.NoError(t, err, "the dial that is refused")
-				server.settle(t, 3)
+				server.settle(t, 2)
+				_, err = dialReality(t, client, server.address())
+				require.NoError(t, err, "the dial after it")
+				server.settle(t, 1)
 				for range 2 {
 					suite, err := dialReality(t, client, server.address())
 					require.NoError(t, err)
@@ -972,6 +1187,7 @@ func TestRealityHelloDropped(t *testing.T) {
 			defer cancel()
 			dial := newDialOf(config).(*utlsFallbackDial)
 			require.NoError(t, dial.ready(ctx, server.address()))
+			dials := 1
 			for {
 				conn, err := net.Dial("tcp", server.listener.Addr().String())
 				require.NoError(t, err)
@@ -985,11 +1201,17 @@ func TestRealityHelloDropped(t *testing.T) {
 				}
 				tlsConn, err := ClientHandshake(ctx, conn, attempt)
 				if err != nil {
-					require.True(t, dial.failed(ctx, server.address(), err), "%s, %s: %v", fingerprint, age.name, err)
+					if !dial.failed(ctx, server.address(), err) {
+						dial.done()
+						dial = newDialOf(config).(*utlsFallbackDial)
+						require.NoError(t, dial.ready(ctx, server.address()))
+						dials++
+					}
 					continue
 				}
 				require.Equal(t, "firefox", candidate.name)
 				require.Equal(t, [4]uint16{chacha, aes, chacha, chacha}[index], tlsConn.ConnectionState().CipherSuite, "%s, %s", fingerprint, age.name)
+				require.Equal(t, 1, dials, "%s, %s", fingerprint, age.name)
 				tlsConn.Close()
 				break
 			}
@@ -1042,7 +1264,9 @@ func TestRealityBurstWithoutFallback(t *testing.T) {
 
 // Without the watch only a refusal moves a dial on. A server that does not answer keeps the dial
 // until its caller gives up, one connection, and the next dial sends the same hello: what a tunnel
-// or a path without the fallback does with a ClientHello is not known.
+// or a path without the fallback does with a ClientHello is not known. A connection that is closed is
+// a refusal of the key share where the list has a hello without: the dial goes through the list once,
+// and the next ones make one connection while the search rests.
 func TestRealityRefusalsOnly(t *testing.T) {
 	withoutAESHardware(t)
 	quietLog(t)
@@ -1084,22 +1308,32 @@ func TestRealityRefusalsOnly(t *testing.T) {
 			cache := &choiceCache{choices: make(map[string]choiceEntry)}
 			client := server.newDialer(t, service.ContextWith[adapter.CacheFile](context.Background(), adapter.CacheFile(cache)), "chrome", mode)
 			destination := M.SocksaddrFromNet(listener.Addr())
-			for index := range 4 {
+			const full, small, smallAES = "with the key share", "without", "without, AES-GCM first"
+			for index, expected := range [][]string{{full}, {full}, {full}, {full}} {
 				if index == 2 {
 					silent.Store(false)
+				}
+				if index >= 2 && mode.fallback {
+					expected = [][]string{{full, small, small, smallAES}, {smallAES}}[index-2]
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 				_, err = client.DialTLSContext(ctx, destination)
 				cancel()
 				require.Error(t, err)
-				hello := <-hellos
-				require.Equal(t, uint16(stdtls.TLS_CHACHA20_POLY1305_SHA256), hello.suites[0])
-				require.Equal(t, !mode.fallback, hello.hybrid != nil, "as configured with the fallback off")
-				select {
-				case <-hellos:
-					t.Fatal("a second connection")
-				case <-time.After(50 * time.Millisecond):
+				time.Sleep(50 * time.Millisecond)
+				var sent []string
+				for range len(hellos) {
+					switch hello := <-hellos; {
+					case hello.hybrid != nil:
+						require.Equal(t, uint16(stdtls.TLS_CHACHA20_POLY1305_SHA256), hello.suites[0])
+						sent = append(sent, full)
+					case hello.suites[0] == stdtls.TLS_CHACHA20_POLY1305_SHA256:
+						sent = append(sent, small)
+					default:
+						sent = append(sent, smallAES)
+					}
 				}
+				require.Equal(t, expected, sent, "dial %d", index+1)
 			}
 			require.Zero(t, cache.writeCount())
 		})
@@ -1285,8 +1519,9 @@ func TestRealityLog(t *testing.T) {
 	has(err.Error(), "or because of a wrong public_key, short_id or server_name")
 	lines = writer.take()
 	require.Len(t, lines, 4, "%q", lines)
-	has(lines[1], "refused chrome (ChaCha20-Poly1305 first), retrying with ", ": REALITY servers up to Xray-core v25.4.30 reject a Client Hello with an X25519MLKEM768 key share when their target takes it; those of")
-	has(lines[2], ", retrying with chrome without X25519MLKEM768 (AES-GCM first): REALITY servers since Xray-core v26.9.8 reject", "; all but Xray-core v1.8.3 to v25.4.30 and sing-box v1.12.0 to v1.12.9 reject a session ID sealed with ChaCha20-Poly1305")
+	has(lines[0], "refused chrome (ChaCha20-Poly1305 first), retrying with chrome without X25519MLKEM768"+sealedWithChaCha+": REALITY servers up to Xray-core v25.4.30 reject a Client Hello with an X25519MLKEM768 key share when their target takes it; those of")
+	has(lines[1], ", retrying with chrome without X25519MLKEM768 (ChaCha20-Poly1305 first): REALITY servers since Xray-core v26.9.8 reject", "; all but Xray-core v1.8.3 to v25.4.30 and sing-box v1.12.0 to v1.12.9 reject a session ID sealed with ChaCha20-Poly1305")
+	has(lines[2], ", retrying with chrome without X25519MLKEM768 (AES-GCM first): REALITY servers since Xray-core v26.9.8 reject", "; those of Xray-core v1.8.3 to v25.4.30 and sing-box v1.12.0 to v1.12.9 reject ChaCha20-Poly1305 first unless the session ID is sealed with it")
 	has(lines[3], "got through to "+address+" (the server took every one for a stranger's: a wrong public_key, short_id or server_name, or a clock that is off)", "; the fallback rests for 30s, chrome without X25519MLKEM768 (AES-GCM first) is used meanwhile")
 
 	// with AES hardware too
@@ -1296,5 +1531,5 @@ func TestRealityLog(t *testing.T) {
 	require.NoError(t, err)
 	lines = writer.take()
 	require.Len(t, lines, 1, "%q", lines)
-	has(lines[0], "firefox without X25519MLKEM768 is answered; it is used; the server "+address+" took TLS_AES_128_GCM_SHA256")
+	has(lines[0], "firefox is answered; it is used; the server "+address+" took TLS_AES_128_GCM_SHA256")
 }

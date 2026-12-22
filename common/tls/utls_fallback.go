@@ -30,8 +30,8 @@ const (
 	utlsFallbackAttempts = 4
 	// local addresses whose choice is remembered
 	utlsFallbackPaths = 8
-	// The fingerprint with the X25519MLKEM768 key share that the fallback goes on to when the
-	// ClientHello without the key share is refused (by a REALITY server since Xray-core
+	// The other fingerprint with the X25519MLKEM768 key share that the fallback goes on to when
+	// the ClientHello without the key share is refused (by a REALITY server since Xray-core
 	// v26.9.8) or not let through. It passes the Russian DPI that freezes the connections of
 	// Chrome 133 with the key share (chrome up to podkop-engine r33), and of safari and
 	// randomized as well, when many are made to one server at once: measured with Firefox 148
@@ -144,6 +144,21 @@ func utlsClassicFingerprint(name string) bool {
 	return false
 }
 
+// utlsKeyShareFirst tells a fingerprint whose hello the fallback sends first as the browser does,
+// with the X25519MLKEM768 key share: every server takes it but a REALITY server of up to Xray-core
+// v25.4.30 (sing-box v1.11) whose target takes that key exchange, and these versions of the browsers
+// send no hello without it. Bursts of 20 and 50 connections with the hellos of Chrome 155, Edge 159
+// and Firefox 162 passed four lines whose DPI froze Chrome 133 in 24 of 31 bursts (2026-12-17).
+//
+// Not Safari 26.3, the hello of safari and of a random that has drawn it: with the key share it froze
+// the server in 4 of 4 bursts from a GL-MT6000 on such a line, each with its first 16 connections, made
+// at once; so did Chrome 133, and the three above froze none in bursts of 64 (2026-12-23). Not
+// randomized: with the key share 0 of 20 and 0 of 50 of its connections got through in October 2026, and
+// the server was frozen for more than 150 s.
+func utlsKeyShareFirst(configured string, id utls.ClientHelloID) bool {
+	return !utlsClassicFingerprint(configured) && id != helloSafari26_3 && id.Client != utls.HelloRandomizedALPN.Client
+}
+
 // utlsFallbackPath is what the fallback has learned from one local address.
 //
 // A path begins with the first candidate, or with the one chosen for the server before (the
@@ -227,6 +242,9 @@ type utlsFallback struct {
 	enabled bool
 	// the ClientHellos in the order they are tried
 	candidates []utlsFallbackCandidate
+	// the first of them has the X25519MLKEM768 key share, those after it are for what that one does
+	// not get through (utlsKeyShareFirst)
+	keyShareFirst bool
 	// The candidates are hellos of a REALITY client. Every one of such a list is refused by the
 	// servers of some time (realityHello.refusedBy), one with the X25519MLKEM768 key share as well as
 	// one without, so what the fallback does between the lists is stricter: rests, failed, the
@@ -293,14 +311,17 @@ func utlsFallbackEnabled(ctx context.Context) bool {
 // newUTLSFallback makes the fallback of a client with the fingerprint configured (of the ID
 // configuredID), nil when it is off and no other hello can be needed. Its candidates, each once:
 //
-//  1. the configured fingerprint without its X25519MLKEM768 key share, as stock sing-box sent
-//     it under REALITY up to 1.14.4 (a fingerprint without the key share as it is): a small ClientHello
-//     that the DPI freezing chrome under bursts of connections lets through, and that every
-//     server takes but a REALITY server since Xray-core v26.9.8;
-//  2. firefox with the key share, which such a server takes and that DPI lets through; for a
-//     REALITY client with ChaCha20-Poly1305 first (a CPU without AES hardware) and then with
-//     AES-GCM first;
-//  3. the configured fingerprint as it is.
+//  1. the configured fingerprint as it is, what the browser sends;
+//  2. the same without its X25519MLKEM768 key share, as stock sing-box sent it under REALITY up to
+//     1.14.4: a small ClientHello for a path that drops the large one, and for a REALITY server
+//     of up to Xray-core v25.4.30 whose target takes X25519MLKEM768;
+//  3. firefox with the key share, which a REALITY server since Xray-core v26.9.8 asks for and the
+//     DPI that freezes others lets through; for a REALITY client with ChaCha20-Poly1305 first (a CPU
+//     without AES hardware) and then with AES-GCM first.
+//
+// A fingerprint without the key share has no second one. safari and randomized begin with the second
+// and have the first at the end (utlsKeyShareFirst), or not at all where firefox is there in both
+// orders.
 //
 // order: how the hellos of the client order their cipher suites (suiteOrdersOf). When a
 // REALITY hello of the configured fingerprint puts ChaCha20-Poly1305 first, the candidates are
@@ -328,6 +349,7 @@ func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configure
 		saved:    -1,
 	}
 	fallback.reality = reality
+	fallback.keyShareFirst = enabled && utlsKeyShareFirst(configured, configuredID)
 	if chachaFirst {
 		fallback.chachaFirst = true
 		fallback.candidates, fallback.keyShare = chachaCandidates(configured, configuredID, enabled)
@@ -339,9 +361,14 @@ func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configure
 		order = suitesOfFingerprint
 	}
 	asConfigured := utlsFallbackCandidate{name: configured, id: configuredID, order: order.of(configuredID)}
-	first := asConfigured
-	first.noMLKEM = !utlsClassicFingerprint(configured)
-	candidates := []utlsFallbackCandidate{first}
+	small := asConfigured
+	small.noMLKEM = !utlsClassicFingerprint(configured)
+	var candidates []utlsFallbackCandidate
+	if fallback.keyShareFirst {
+		candidates = append(candidates, asConfigured)
+	}
+	withoutKeyShare := len(candidates)
+	candidates = append(candidates, small)
 	// the same ClientHello is not tried twice: random may have taken firefox
 	id, err := uTLSClientHelloID(utlsFallbackWithKeyShare)
 	if err == nil && id != configuredID {
@@ -354,7 +381,11 @@ func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configure
 			candidates = append(candidates, withKeyShare)
 		}
 	}
-	if first.noMLKEM {
+	// Where firefox is there in both orders the full hello is left out. The servers that take it take
+	// firefox with AES-GCM first as well, and with a fourth candidate one dial would not get from the
+	// second one round to the first when a server is replaced by an older one that closes the connection:
+	// the second, having worked, is tried twice then (failed).
+	if small.noMLKEM && !fallback.keyShareFirst && len(candidates) < 3 {
 		candidates = append(candidates, asConfigured)
 		fallback.configured = len(candidates) - 1
 	}
@@ -362,7 +393,8 @@ func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configure
 		return nil
 	}
 	if reality {
-		fallback.configured, fallback.keyShare = 0, 1
+		// one of the first two has the key share, the other has not
+		fallback.configured, fallback.keyShare = withoutKeyShare, 1-withoutKeyShare
 	}
 	fallback.candidates = candidates
 	return fallback
@@ -373,43 +405,46 @@ func newUTLSFallback(ctx context.Context, logger logger.ContextLogger, configure
 // one with the X25519MLKEM768 key share. No hello with ChaCha20-Poly1305 first is taken by every
 // server (realitySessionIDSeal), and a link does not say which server is behind it:
 //
-//  1. the configured fingerprint without its key share, ChaCha20-Poly1305 first: what a server of
-//     Xray-core v25.5.16 to v26.9.7 takes, one before v1.8.3, and one of sing-box but v1.12.0 to
-//     v1.12.9;
-//  2. the configured fingerprint as it is, ChaCha20-Poly1305 first: the hello the browser sends
-//     on such a CPU, which a server since v26.9.8 takes;
-//  3. the first one with the session ID sealed with ChaCha20-Poly1305: a server of Xray-core
-//     v1.8.3 to v25.4.30 or of sing-box v1.12.0 to v1.12.9. Without the key share: Xray-core of
-//     that time does not serve a connection whose target takes X25519MLKEM768 of the client;
-//  4. the first one with AES-GCM first, what podkop-engine sent up to r33: the way back, which
-//     every server takes but one since v26.9.8.
+//  1. the configured fingerprint as it is, ChaCha20-Poly1305 first: the hello the browser sends on
+//     such a CPU, which a server since Xray-core v25.5.16 takes, one of sing-box since v1.12.10, and
+//     one before v1.8.3 (sing-box v1.12) whose target does not take X25519MLKEM768;
+//  2. without its key share and with the session ID sealed with ChaCha20-Poly1305: a server of
+//     Xray-core v1.8.3 to v25.4.30 or of sing-box v1.12.0 to v1.12.9. Without the key share: Xray-core
+//     of that time does not serve a connection whose target takes X25519MLKEM768 of the client;
+//  3. without its key share, sealed with AES-GCM: a server before those whose target takes
+//     X25519MLKEM768, and a newer one on a path that drops the large hello;
+//  4. the same with AES-GCM first, what podkop-engine sent up to r33: the way back, which every
+//     server takes but one since v26.9.8.
 //
-// A fingerprint without the key share (edge, Edge 85) has no hello with it: its servers since
-// v26.9.8 get the one of the browser's present version, edge159, in the third place, after the
-// hello for the older servers, which is where links with fp=edge lead as a rule (the three of the
-// provider links of 2026-12-17 were such servers). randomized with its key share froze the path
-// in every burst of October 2026, so firefox goes in its place.
+// randomized begins with the third (utlsKeyShareFirst); firefox is what it has with the key share,
+// in the second place. A fingerprint without the key share (edge, Edge 85) begins with it as well:
+// its servers since v26.9.8 get the one of the browser's present version, edge159, in the third
+// place, after the hello for the older servers, which is where links with fp=edge lead as a rule (the
+// three of the provider links of 2026-12-17 were such servers).
 //
 // With the fallback off (enabled) nobody asked for another fingerprint or for one without its key
 // share: the candidates are the configured fingerprint as it is, with its session ID sealed with
 // AES-GCM, with ChaCha20-Poly1305, and with AES-GCM first, the hello such a client sent up to
 // r34, so it keeps every server it had.
 func chachaCandidates(configured string, id utls.ClientHelloID, enabled bool) (candidates []utlsFallbackCandidate, keyShare int) {
-	first := utlsFallbackCandidate{name: configured, id: id, noMLKEM: enabled && !utlsClassicFingerprint(configured), order: suitesChaChaFirst}
-	sealed, aesFirst, withKeyShare := first, first, first
+	asConfigured := utlsFallbackCandidate{name: configured, id: id, order: suitesChaChaFirst}
+	small := asConfigured
+	small.noMLKEM = enabled && !utlsClassicFingerprint(configured)
+	sealed, aesFirst := small, small
 	sealed.chachaSeal = true
 	aesFirst.order = suitesAESFirst
 	switch {
 	case !enabled:
-		return []utlsFallbackCandidate{first, sealed, aesFirst}, -1
-	case !first.noMLKEM:
-		withKeyShare.name, withKeyShare.id = "edge159", helloEdge159
-		return []utlsFallbackCandidate{first, sealed, withKeyShare, aesFirst}, 2
-	case id.Client == utls.HelloRandomizedALPN.Client:
-		withKeyShare.name, withKeyShare.id = utlsFallbackWithKeyShare, helloFirefox162
+		return []utlsFallbackCandidate{asConfigured, sealed, aesFirst}, -1
+	case utlsKeyShareFirst(configured, id):
+		return []utlsFallbackCandidate{asConfigured, sealed, small, aesFirst}, 0
+	case small.noMLKEM:
+		firefox := utlsFallbackCandidate{name: utlsFallbackWithKeyShare, id: helloFirefox162, order: suitesChaChaFirst}
+		return []utlsFallbackCandidate{small, firefox, sealed, aesFirst}, 1
+	default:
+		edge := utlsFallbackCandidate{name: "edge159", id: helloEdge159, order: suitesChaChaFirst}
+		return []utlsFallbackCandidate{small, sealed, edge, aesFirst}, 2
 	}
-	withKeyShare.noMLKEM = false
-	return []utlsFallbackCandidate{first, withKeyShare, sealed, aesFirst}, 1
 }
 
 // warn writes a line of the fallback, once in utlsFallbackLogInterval: a path that answers
@@ -439,8 +474,27 @@ func (f *utlsFallback) warn(message ...any) {
 	line.more = 0
 }
 
+// choiceName names a candidate in the cache file. After a first one with the key share the others say
+// so. The fallback of r33 and r34 had none there: it began without the key share, which nearly every
+// server takes, so what it chose does not tell that the server or the path does not take the hello
+// with it. Such a choice names no candidate now, and the server is searched again, once: a server that
+// takes the first candidate gets it from the first connection on, not a day later.
+func (f *utlsFallback) choiceName(index int) string {
+	name := f.candidates[index].String()
+	if f.keyShareFirst && index > 0 {
+		name += " after " + f.candidates[0].String()
+	}
+	return name
+}
+
 // load reads the choice for the server from the cache file, once: the first dial gives the
 // key. outcome: the block detector is told what the dials meet. The caller holds the lock.
+//
+// The full hello of a list that begins without its key share (utlsKeyShareFirst) is not taken from the
+// file: every connection would begin with a hello that freezes a server when many are made at once. For
+// random the name does not even tell that this hello got through: random draws a browser at every start
+// of the program, and what one start kept for the hello of Chrome or Firefox has the name of Safari's
+// in the next. The server is searched again instead, from the first candidate.
 func (f *utlsFallback) load(serverName string, destination M.Socksaddr, outcome bool) {
 	if f.key != "" {
 		return
@@ -457,12 +511,17 @@ func (f *utlsFallback) load(serverName string, destination M.Socksaddr, outcome 
 	if !loaded || time.Since(at) >= utlsFallbackRecheck {
 		return
 	}
+	first := f.candidates[0]
 	for index, candidate := range f.candidates {
-		if candidate.String() == choice {
-			f.saved, f.savedAt = index, at
-			f.known = true
+		if f.choiceName(index) != choice {
+			continue
+		}
+		if first.noMLKEM && candidate.name == first.name && !candidate.noMLKEM {
 			return
 		}
+		f.saved, f.savedAt = index, at
+		f.known = true
+		return
 	}
 }
 
@@ -474,7 +533,7 @@ func (f *utlsFallback) store(path *utlsFallbackPath, now time.Time) {
 	if f.cache == nil || f.key == "" {
 		return
 	}
-	cache, key, choice := f.cache, f.key, f.candidates[path.position].String()
+	cache, key, choice := f.cache, f.key, f.choiceName(path.position)
 	go func() {
 		f.storing.Lock()
 		defer f.storing.Unlock()
@@ -818,10 +877,10 @@ func (d *utlsFallbackDial) recordAnswered(path *utlsFallbackPath, now time.Time)
 	f.outcome.answered(now, func(flags byte, fingerprint string) (byte, string) {
 		switch {
 		case d.position == 0 || candidate.classic():
-			// A ClientHello without the key share completed: the server is none since
-			// Xray-core v26.9.8, whatever refused the first candidate. A server of v25.4.30 or
-			// older refuses a hello with ChaCha20-Poly1305 first and takes the same one with
-			// AES-GCM first.
+			// The first candidate completed: nothing refuses it. Or a ClientHello without the
+			// key share did: the server is none since Xray-core v26.9.8, whatever refused the
+			// first candidate. A server of v25.4.30 or older refuses a hello with
+			// ChaCha20-Poly1305 first and takes the same one with AES-GCM first.
 			flags = 0
 		case f.sawRefused:
 			flags = adapter.DetectRefused

@@ -20,16 +20,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const outcomeLocal = "192.0.2.10"
+const (
+	outcomeLocal = "192.0.2.10"
+	// the first candidate of outcomeClient
+	randomizedWithout = "randomized without X25519MLKEM768"
+)
 
 // outcomeClient makes a client with the fallback on over the cache; called again, it is the
-// client after a restart.
+// client after a restart. Its first ClientHello has no X25519MLKEM768 key share, the second is
+// firefox with it: a REALITY server since Xray-core v26.9.8 refuses the first.
 func outcomeClient(t *testing.T, cache *choiceCache) (Config, context.Context) {
 	t.Helper()
 	setFallback(t, true)
 	quietLog(t)
 	ctx := service.ContextWith[adapter.CacheFile](context.Background(), adapter.CacheFile(cache))
-	config, _ := fallbackClientIn(t, ctx, "chrome", true)
+	config, _ := fallbackClientIn(t, ctx, "randomized", true)
 	return config, ctx
 }
 
@@ -178,10 +183,59 @@ func TestDetectOutcomeRefused(t *testing.T) {
 	fallback.access.Lock()
 	fallback.paths[0].chosen = time.Now().Add(-2 * utlsFallbackRecheck)
 	fallback.access.Unlock()
-	require.Equal(t, chromeWithout, answerOnce(t, ctx, config))
+	require.Equal(t, randomizedWithout, answerOnce(t, ctx, config))
 	entry = outcomeOf(t, cache, writer)
 	require.Zero(t, entry.flags)
-	require.Equal(t, chromeWithout, entry.fingerprint)
+	require.Equal(t, randomizedWithout, entry.fingerprint)
+}
+
+// What the block detector of podkop reads of the ClientHello in use, for a client whose first one has
+// the key share: the configured name is that one, the browser's own; the name with " without
+// X25519MLKEM768" says that the server refused it (one of up to Xray-core v25.4.30) or that the path did
+// not let it through; another name that the path lets no hello of the fingerprint through. No flag
+// says that the server is one since v26.9.8: such a server refuses nothing here.
+func TestDetectOutcomeNamesTheHello(t *testing.T) {
+	setFallback(t, true)
+	quietLog(t)
+	for _, test := range []struct {
+		name string
+		// what the ClientHellos before the one that completes meet: nil is no answer
+		met         []error
+		fingerprint string
+	}{
+		{"taken", nil, "chrome"},
+		{"refused", []error{new(realityVerifyError)}, chromeWithout},
+		{"closed", []error{io.EOF}, chromeWithout},
+		{"dropped", []error{nil, nil}, chromeWithout},
+		{"both dropped", []error{nil, nil, nil}, "firefox"},
+		{"dropped, and a server since v26.9.8", []error{nil, nil, firstRefused()}, "firefox"},
+	} {
+		cache := &choiceCache{choices: make(map[string]choiceEntry)}
+		ctx := service.ContextWith[adapter.CacheFile](context.Background(), adapter.CacheFile(cache))
+		for _, restarted := range []bool{false, true} {
+			config, _ := fallbackClientIn(t, ctx, "chrome", true)
+			dial := newDialOf(config)
+			require.NoError(t, dial.ready(ctx, fallbackServer))
+			attemptName(t, dial, outcomeLocal)
+			for _, err := range test.met {
+				if restarted {
+					break
+				}
+				if err == nil {
+					lost(t, dial)
+				} else {
+					require.True(t, dial.failed(ctx, fallbackServer, err), test.name)
+				}
+				attemptName(t, dial, outcomeLocal)
+			}
+			dial.answered(0x1301)
+			dial.done()
+			entry := outcomeOf(t, cache, writerOf(config))
+			require.Zero(t, entry.flags, test.name)
+			require.Equal(t, test.fingerprint, entry.fingerprint, test.name)
+			cache.wait(t, dial.(*utlsFallbackDial).fallback.choiceName(dial.(*utlsFallbackDial).position))
+		}
+	}
 }
 
 // A saved choice has worked here, so a failure of another kind does not walk the list. A failed
@@ -280,7 +334,7 @@ func TestDetectOutcomeLeftCandidate(t *testing.T) {
 	writer := writerOf(config)
 	slow := newDialOf(config)
 	require.NoError(t, slow.ready(ctx, fallbackServer))
-	require.Equal(t, chromeWithout, attemptName(t, slow, outcomeLocal))
+	require.Equal(t, randomizedWithout, attemptName(t, slow, outcomeLocal))
 	dial := newDialOf(config)
 	attemptName(t, dial, outcomeLocal)
 	lost(t, dial)
@@ -308,18 +362,18 @@ func TestDetectOutcomeWritesOnChange(t *testing.T) {
 	config, ctx := outcomeClient(t, cache)
 	writer := writerOf(config)
 	for range 5 {
-		require.Equal(t, chromeWithout, answerOnce(t, ctx, config))
+		require.Equal(t, randomizedWithout, answerOnce(t, ctx, config))
 	}
 	settled(t, writer)
 	require.Equal(t, 1, cache.outcomeWriteCount())
-	require.Equal(t, chromeWithout, outcomeOf(t, cache, writer).fingerprint)
-	cache.wait(t, chromeWithout)
+	require.Equal(t, randomizedWithout, outcomeOf(t, cache, writer).fingerprint)
+	cache.wait(t, randomizedWithout)
 
 	// a restart reads the state
 	config, ctx = outcomeClient(t, cache)
 	writer = writerOf(config)
 	for range 5 {
-		require.Equal(t, chromeWithout, answerOnce(t, ctx, config))
+		require.Equal(t, randomizedWithout, answerOnce(t, ctx, config))
 	}
 	settled(t, writer)
 	require.Equal(t, 1, cache.outcomeWriteCount())
@@ -339,11 +393,11 @@ func TestDetectOutcomeWritesOnChange(t *testing.T) {
 
 	// another path goes on to its own candidate: told once, then the paths do not write by turns
 	time.Sleep(5 * time.Millisecond)
-	require.Equal(t, chromeWithout, answerOnce(t, ctx, config))
+	require.Equal(t, randomizedWithout, answerOnce(t, ctx, config))
 	settled(t, writer)
 	require.Equal(t, 3, cache.outcomeWriteCount())
 	second := newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, second, "198.51.100.7"))
+	require.Equal(t, randomizedWithout, attemptName(t, second, "198.51.100.7"))
 	lost(t, second)
 	attemptName(t, second, "198.51.100.7")
 	lost(t, second)
@@ -354,7 +408,7 @@ func TestDetectOutcomeWritesOnChange(t *testing.T) {
 	require.Equal(t, 4, cache.outcomeWriteCount())
 	// the next dial there tries the first one again (answered)
 	second = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, second, "198.51.100.7"))
+	require.Equal(t, randomizedWithout, attemptName(t, second, "198.51.100.7"))
 	lost(t, second)
 	require.Equal(t, "firefox", attemptName(t, second, "198.51.100.7"))
 	second.answered(0x1301)
@@ -378,7 +432,7 @@ func TestDetectOutcomeWritesOnChange(t *testing.T) {
 func TestDetectOutcomeFailureAfterRestart(t *testing.T) {
 	old := time.Now().Add(-time.Hour).Truncate(time.Second)
 	cache := &choiceCache{choices: make(map[string]choiceEntry)}
-	key := "chrome example.org " + fallbackServer.String()
+	key := "randomized example.org " + fallbackServer.String()
 	require.NoError(t, cache.StoreDetectOutcome(key, adapter.DetectNoAnswer, "", old))
 	config, ctx := outcomeClient(t, cache)
 	writer := writerOf(config)

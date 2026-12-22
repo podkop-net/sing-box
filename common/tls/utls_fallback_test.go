@@ -32,8 +32,11 @@ func (c localAddrConn) LocalAddr() net.Addr {
 	return &net.TCPAddr{IP: net.ParseIP(c.local), Port: 40000}
 }
 
-// the first candidate of a client configured with chrome
-const chromeWithout = "chrome without X25519MLKEM768"
+// the second candidate of a client configured with chrome, and its name in the cache file
+const (
+	chromeWithout      = "chrome without X25519MLKEM768"
+	chromeWithoutSaved = chromeWithout + " after chrome"
+)
 
 func setFallback(t *testing.T, on bool) {
 	previous := utlsFallbackEnvironment
@@ -117,22 +120,36 @@ func namesOf(t *testing.T, config Config) string {
 	return dial.(*utlsFallbackDial).fallback.names()
 }
 
-// The candidates: the configured fingerprint without its X25519MLKEM768 key share (as it is
-// when it has none), firefox, the configured one as it is; each once.
+// The candidates: the configured fingerprint as it is, without its X25519MLKEM768 key share, and
+// firefox; each once. safari and randomized come last with the key share, and so does a random that has
+// drawn Safari.
 func TestUTLSFallbackCandidates(t *testing.T) {
 	setFallback(t, true)
 	for _, reality := range []bool{false, true} {
-		config, _ := fallbackClient(t, "chrome", reality)
-		require.Equal(t, chromeWithout+", firefox, chrome", namesOf(t, config))
-		require.Equal(t, namesOf(t, config), namesOf(t, config.Clone()))
-		config, _ = fallbackClient(t, "", reality)
-		require.Equal(t, chromeWithout+", firefox, chrome", namesOf(t, config))
-		config, _ = fallbackClient(t, "firefox", reality)
-		require.Equal(t, "firefox without X25519MLKEM768, firefox", namesOf(t, config))
-		config, _ = fallbackClient(t, "safari", reality)
-		require.Equal(t, "safari without X25519MLKEM768, firefox, safari", namesOf(t, config))
-		config, _ = fallbackClient(t, "edge", reality)
-		require.Equal(t, "edge, firefox", namesOf(t, config))
+		for _, test := range []struct{ fingerprint, names string }{
+			{"chrome", "chrome, " + chromeWithout + ", firefox"},
+			{"", "chrome, " + chromeWithout + ", firefox"},
+			{"firefox", "firefox, firefox without X25519MLKEM768"},
+			{"edge159", "edge159, edge159 without X25519MLKEM768, firefox"},
+			{"safari", "safari without X25519MLKEM768, firefox, safari"},
+			{"edge", "edge, firefox"},
+			{"ios", "ios, firefox"},
+			{"randomized", "randomized without X25519MLKEM768, firefox, randomized"},
+		} {
+			config, _ := fallbackClient(t, test.fingerprint, reality)
+			require.Equal(t, test.names, namesOf(t, config))
+			require.Equal(t, namesOf(t, config), namesOf(t, config.Clone()))
+			fallback := newDialOf(config).(*utlsFallbackDial).fallback
+			configured := fallback.candidates[fallback.configured]
+			require.Equal(t, test.fingerprint == "", configured.name != test.fingerprint, "its name is in the key of the cache file")
+			if !reality {
+				require.Equal(t, -1, fallback.keyShare)
+				require.False(t, configured.noMLKEM, "as configured while nothing has worked")
+				continue
+			}
+			require.True(t, configured.classic(), "without the key share while nothing has worked")
+			require.False(t, fallback.candidates[fallback.keyShare].classic())
+		}
 	}
 	config, _ := fallbackClient(t, "android", false)
 	require.Equal(t, "android, firefox", namesOf(t, config))
@@ -141,7 +158,10 @@ func TestUTLSFallbackCandidates(t *testing.T) {
 	t.Cleanup(func() { randomFingerprint = previous })
 	randomFingerprint, _ = uTLSClientHelloID("firefox")
 	config, _ = fallbackClient(t, "random", false)
-	require.Equal(t, "random without X25519MLKEM768, random", namesOf(t, config))
+	require.Equal(t, "random, random without X25519MLKEM768", namesOf(t, config))
+	randomFingerprint, _ = uTLSClientHelloID("safari")
+	config, _ = fallbackClient(t, "random", false)
+	require.Equal(t, "random without X25519MLKEM768, firefox, random", namesOf(t, config))
 
 	setFallback(t, false)
 	config, _ = fallbackClient(t, "chrome", false)
@@ -176,16 +196,16 @@ func ordersOf(t *testing.T, config Config) []bool {
 }
 
 // On a CPU without AES hardware a REALITY hello of chrome, edge, firefox and randomized puts
-// ChaCha20-Poly1305 first (auto): the small hello first, as on every CPU, then the hello with the
-// key share, the browser's own (edge159 for edge, which has none, firefox for randomized), the
-// small one sealed as the servers of Xray-core v1.8.3 to v25.4.30 want it, and last the hello a CPU
-// with AES hardware begins with. TLS keeps its names and firefox second.
+// ChaCha20-Poly1305 first (auto): the browser's own hello first, as on every CPU, then without the key
+// share the one sealed as the servers of Xray-core v1.8.3 to v25.4.30 want it, the one sealed as the
+// others do, and last the one with AES-GCM first. edge has the key share in the hello of edge159,
+// randomized, which begins without it, in that of firefox. TLS has the names of a CPU with it.
 func TestUTLSFallbackCandidatesWithoutAES(t *testing.T) {
 	hardware := hasAESGCMHardware
 	t.Cleanup(func() { hasAESGCMHardware = hardware })
 	hasAESGCMHardware = false
 	setFallback(t, true)
-	const withoutAES = chromeWithoutChaCha + ", " + chromeChaCha + ", " + chromeWithout + sealedWithChaCha + ", " + chromeWithout + withAESFirst
+	const withoutAES = chromeChaCha + ", " + chromeWithout + sealedWithChaCha + ", " + chromeWithoutChaCha + ", " + chromeWithout + withAESFirst
 	config, _ := fallbackClient(t, "chrome", true)
 	require.Equal(t, withoutAES, namesOf(t, config))
 	require.Equal(t, namesOf(t, config), namesOf(t, config.Clone()))
@@ -194,7 +214,7 @@ func TestUTLSFallbackCandidatesWithoutAES(t *testing.T) {
 	// a dial the fallback does not follow sends a hello every server takes
 	require.Equal(t, suitesAESFirst, config.(*RealityClientConfig).uClient.orderReality)
 	require.Equal(t, 3, newDialOf(config).(*utlsFallbackDial).fallback.configured, "AES-GCM first while nothing has worked")
-	require.Equal(t, 1, newDialOf(config).(*utlsFallbackDial).fallback.keyShare)
+	require.Equal(t, 0, newDialOf(config).(*utlsFallbackDial).fallback.keyShare)
 	config, _ = fallbackClient(t, "", true)
 	require.Equal(t, withoutAES, namesOf(t, config))
 
@@ -207,7 +227,7 @@ func TestUTLSFallbackCandidatesWithoutAES(t *testing.T) {
 
 	// TLS keeps its names and its order, the client's
 	config, _ = fallbackClient(t, "chrome", false)
-	require.Equal(t, chromeWithout+", firefox, chrome", namesOf(t, config), "TLS: firefox second as before")
+	require.Equal(t, "chrome, "+chromeWithout+", firefox", namesOf(t, config))
 	require.Equal(t, suitesChaChaFirst, config.(*UTLSClientConfig).order)
 	config, _ = fallbackClient(t, "edge", false)
 	require.Equal(t, "edge, firefox", namesOf(t, config))
@@ -216,23 +236,28 @@ func TestUTLSFallbackCandidatesWithoutAES(t *testing.T) {
 	require.Equal(t, []bool{true, true, true, false}, ordersOf(t, config))
 	// randomized with the key share froze every path of October 2026: never a candidate
 	config, _ = fallbackClient(t, "randomized", true)
-	require.Equal(t, strings.Replace(strings.ReplaceAll(withoutAES, "chrome", "randomized"), "randomized (", "firefox (", 1), namesOf(t, config))
+	const randomizedWithout = "randomized without X25519MLKEM768"
+	require.Equal(t, randomizedWithout+" (ChaCha20-Poly1305 first), "+firefoxChaCha+", "+randomizedWithout+sealedWithChaCha+", "+randomizedWithout+withAESFirst, namesOf(t, config))
+	require.Equal(t, 1, newDialOf(config).(*utlsFallbackDial).fallback.keyShare)
 	require.Equal(t, []bool{true, true, true, false}, ordersOf(t, config))
 	// A fingerprint of one order on every CPU, as before. The firefox it goes on to goes by the CPU,
-	// then as up to r34, for the servers that refuse it with ChaCha20-Poly1305 first.
+	// then as up to r34, for the servers that refuse it with ChaCha20-Poly1305 first. They are those that
+	// take safari with the key share, which froze a server in every burst: not a candidate here.
 	config, _ = fallbackClient(t, "safari", true)
-	require.Equal(t, "safari without X25519MLKEM768, "+firefoxChaCha+", firefox"+withAESFirst+", safari", namesOf(t, config))
-	require.Equal(t, []bool{false, true, false, false}, ordersOf(t, config))
+	require.Equal(t, "safari without X25519MLKEM768, "+firefoxChaCha+", firefox"+withAESFirst, namesOf(t, config))
+	require.Equal(t, []bool{false, true, false}, ordersOf(t, config))
 	require.Equal(t, 0, newDialOf(config).(*utlsFallbackDial).fallback.configured, "nearly every server takes it")
 	require.Equal(t, 1, newDialOf(config).(*utlsFallbackDial).fallback.keyShare)
 	config, _ = fallbackClient(t, "ios", true)
 	require.Equal(t, "ios, "+firefoxChaCha+", firefox"+withAESFirst, namesOf(t, config))
 	config, _ = fallbackClient(t, "ios", false)
 	require.Equal(t, "ios, firefox", namesOf(t, config), "TLS: the order is no matter of the candidate")
-	// with AES hardware the REALITY list is the one before
+	config, _ = fallbackClient(t, "safari", false)
+	require.Equal(t, "safari without X25519MLKEM768, firefox, safari", namesOf(t, config))
+	// with AES hardware
 	hasAESGCMHardware = true
 	config, _ = fallbackClient(t, "chrome", true)
-	require.Equal(t, chromeWithout+", firefox, chrome", namesOf(t, config))
+	require.Equal(t, "chrome, "+chromeWithout+", firefox", namesOf(t, config))
 	require.Equal(t, []bool{false, false, false}, ordersOf(t, config))
 	config, _ = fallbackClient(t, "edge", true)
 	require.Equal(t, "edge, firefox", namesOf(t, config))
@@ -262,7 +287,7 @@ func TestUTLSFallbackCipherOrderOption(t *testing.T) {
 	require.Equal(t, namesOf(t, client("chrome", "auto")), forced)
 	require.Equal(t, namesOf(t, client("edge", "auto")), forcedEdge)
 	config = client("chrome", "aes_first")
-	require.Equal(t, chromeWithout+", firefox, chrome", namesOf(t, config))
+	require.Equal(t, "chrome, "+chromeWithout+", firefox", namesOf(t, config))
 	require.Equal(t, []bool{false, false, false}, ordersOf(t, config))
 	require.Equal(t, suitesAESFirst, config.(*RealityClientConfig).uClient.orderReality)
 	// randomized is what the process drew; asked for AES-GCM first it is another hello, and its
@@ -272,51 +297,95 @@ func TestUTLSFallbackCipherOrderOption(t *testing.T) {
 	require.Equal(t, "randomized without X25519MLKEM768, firefox, randomized", namesOf(t, client("randomized", "auto")))
 }
 
-// A choice of AES-GCM first that r33 or r34 kept on a CPU without AES hardware (chrome without its
-// key share, edge, firefox) is no choice of the list there: the server is searched again, for it
-// may take ChaCha20-Poly1305 first in a hello those releases did not have. A choice that names its
-// order goes on.
+// What a choice in the cache file is worth, by the release that kept it. One of r33 or r34, which began
+// with the hello without the key share, does not tell that the server refuses the one with it: the
+// server is searched again, once, and begins with the browser's own hello. On a CPU without AES hardware
+// their choices had AES-GCM first, which is another reason. What this fallback chose itself goes on, and
+// so does a choice of a list that begins as before (edge, ios, safari, randomized), but for the full hello
+// of safari and randomized, whoever kept it: it freezes a server in a burst, and no start begins with it.
 func TestUTLSFallbackChoiceOfEarlierReleases(t *testing.T) {
 	hardware := hasAESGCMHardware
 	t.Cleanup(func() { hasAESGCMHardware = hardware })
-	hasAESGCMHardware = false
 	setFallback(t, true)
 	quietLog(t)
+	const safariWithout = "safari without X25519MLKEM768"
 	for _, testCase := range []struct {
-		fingerprint, saved, loaded string
-		chachaFirst                bool
+		aesHardware        bool
+		fingerprint, saved string
+		// the candidate the client begins with then, "" for the first one of a new search
+		loaded string
 	}{
-		{"chrome", chromeWithout, "", false},
-		{"chrome", "firefox", "", false},
-		{"chrome", "chrome", "", false},
-		{"chrome", chromeWithoutChaCha, chromeWithoutChaCha, true},
-		{"chrome", chromeChaCha, chromeChaCha, true},
-		{"chrome", chromeWithout + sealedWithChaCha, chromeWithout + sealedWithChaCha, true},
-		{"chrome", chromeWithout + withAESFirst, chromeWithout + withAESFirst, false},
-		{"edge", "edge", "", false},
-		{"edge", "firefox", "", false},
-		{"edge", edgeChaCha, edgeChaCha, true},
-		{"firefox", "firefox", "", false},
-		{"firefox", "firefox without X25519MLKEM768", "", false},
-		{"safari", "safari without X25519MLKEM768", "safari without X25519MLKEM768", false},
-		{"safari", "firefox", "", false},
+		{false, "chrome", chromeWithout, ""},
+		{false, "chrome", "firefox", ""},
+		{false, "chrome", "chrome", ""},
+		{false, "chrome", chromeWithoutChaCha, ""},
+		{false, "chrome", chromeChaCha, chromeChaCha},
+		{false, "chrome", chromeWithout + sealedWithChaCha, ""},
+		{false, "chrome", chromeWithout + withAESFirst, ""},
+		{false, "chrome", chromeWithoutChaCha + " after " + chromeChaCha, chromeWithoutChaCha},
+		{false, "chrome", chromeWithout + sealedWithChaCha + " after " + chromeChaCha, chromeWithout + sealedWithChaCha},
+		{false, "chrome", chromeWithout + withAESFirst + " after " + chromeChaCha, chromeWithout + withAESFirst},
+		{false, "edge", "edge", ""},
+		{false, "edge", "firefox", ""},
+		{false, "edge", edgeChaCha, edgeChaCha},
+		{false, "edge", "edge" + sealedWithChaCha, "edge" + sealedWithChaCha},
+		{false, "firefox", "firefox", ""},
+		{false, "firefox", "firefox without X25519MLKEM768", ""},
+		{false, "safari", safariWithout, safariWithout},
+		{false, "safari", "firefox", ""},
+		{false, "safari", "safari", ""},
+		{false, "ios", "ios", "ios"},
+		{false, "ios", "firefox", ""},
+		{true, "chrome", chromeWithout, ""},
+		{true, "chrome", "firefox", ""},
+		{true, "chrome", "chrome", "chrome"},
+		{true, "chrome", chromeWithoutSaved, chromeWithout},
+		{true, "chrome", "firefox after chrome", "firefox"},
+		{true, "firefox", "firefox without X25519MLKEM768", ""},
+		{true, "firefox", "firefox", "firefox"},
+		{true, "safari", safariWithout, safariWithout},
+		{true, "safari", "firefox", "firefox"},
+		{true, "safari", safariWithout + " after safari", ""},
+		{true, "safari", "safari", ""},
+		{true, "edge", "edge", "edge"},
+		{true, "edge", "firefox", "firefox"},
+		{true, "ios", "firefox", "firefox"},
+		{true, "randomized", "randomized without X25519MLKEM768", "randomized without X25519MLKEM768"},
+		{true, "randomized", "firefox", "firefox"},
+		{true, "randomized", "randomized", ""},
 	} {
+		hasAESGCMHardware = testCase.aesHardware
+		name := testCase.fingerprint + ", " + testCase.saved
 		cache := &choiceCache{choices: make(map[string]choiceEntry)}
 		key := adapter.DetectOutcomeKey(testCase.fingerprint, "example.org", fallbackServer)
 		require.NoError(t, cache.StoreUTLSChoice(key, testCase.saved, time.Now().Add(-time.Hour)))
 		ctx := service.ContextWith[adapter.CacheFile](context.Background(), adapter.CacheFile(cache))
-		config, _ := fallbackClientIn(t, ctx, testCase.fingerprint, true)
-		dial := newDialOf(config).(*utlsFallbackDial)
-		require.NoError(t, dial.ready(ctx, fallbackServer))
-		attempt, _ := dial.attempt(localAddrConn{local: "192.0.2.10"})
-		if testCase.loaded == "" {
-			require.True(t, dial.probe, testCase.saved)
-			require.Equal(t, dial.fallback.candidates[0], dial.fallback.candidates[dial.position], testCase.saved)
-		} else {
-			require.False(t, dial.probe, testCase.saved)
-			require.Equal(t, testCase.loaded, dial.fallback.candidates[dial.position].String(), testCase.saved)
-			require.Equal(t, testCase.chachaFirst, attempt.(*RealityClientConfig).uClient.orderReality == suitesChaChaFirst, testCase.saved)
+		client := func() *utlsFallbackDial {
+			config, _ := fallbackClientIn(t, ctx, testCase.fingerprint, true)
+			dial := newDialOf(config).(*utlsFallbackDial)
+			require.NoError(t, dial.ready(ctx, fallbackServer))
+			dial.attempt(localAddrConn{local: "192.0.2.10"})
+			return dial
 		}
+		dial := client()
+		if testCase.loaded != "" {
+			require.False(t, dial.probe, name)
+			require.Equal(t, testCase.loaded, dial.fallback.candidates[dial.position].String(), name)
+			dial.done()
+			continue
+		}
+		require.True(t, dial.probe, name)
+		require.Zero(t, dial.position, name)
+		// a server that takes the second candidate alone is searched once, not on every start
+		require.True(t, dial.failed(ctx, fallbackServer, &realityStrangerError{new(realityVerifyError)}))
+		dial.attempt(localAddrConn{local: "192.0.2.10"})
+		require.Equal(t, 1, dial.position, name)
+		dial.answered(0x1301)
+		dial.done()
+		cache.wait(t, dial.fallback.choiceName(1))
+		dial = client()
+		require.False(t, dial.probe, name)
+		require.Equal(t, 1, dial.position, name)
 		dial.done()
 	}
 }
@@ -336,7 +405,7 @@ func TestUTLSFallbackOption(t *testing.T) {
 		}
 		return in(ctx)
 	}
-	const all = chromeWithout + ", firefox, chrome"
+	const all = "chrome, " + chromeWithout + ", firefox"
 	setFallback(t, true)
 	require.Equal(t, all, names(nil))
 	require.Empty(t, names(&option.UTLSFallbackOptions{}), "enabled: false turns it off whatever the environment says")
@@ -372,65 +441,65 @@ func TestUTLSFallbackDial(t *testing.T) {
 		dial := newDial()
 		require.NoError(t, dial.ready(context.Background(), fallbackServer))
 		name, watched := attemptWatched(t, dial, "192.0.2.10")
-		require.Equal(t, chromeWithout, name)
+		require.Equal(t, "chrome", name)
 		require.True(t, watched)
 		lost(t, dial)
-		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"), "once more with the same ClientHello")
+		require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"), "once more with the same ClientHello")
 		lost(t, dial)
-		require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
+		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 		dial.answered(0x1301)
 		dial.done()
 		lines := warnings.take()
 		require.Len(t, lines, 3)
-		require.Contains(t, lines[0], "tls: ClientHello to 192.0.2.1:443 unanswered with "+chromeWithout+", trying it once more")
-		require.Contains(t, lines[1], "tls: ClientHello to 192.0.2.1:443 unanswered with "+chromeWithout+", retrying with firefox")
-		require.Contains(t, lines[2], "tls: firefox is answered where "+chromeWithout+" was not; it is used from now on")
+		require.Contains(t, lines[0], "tls: ClientHello to 192.0.2.1:443 unanswered with chrome, trying it once more")
+		require.Contains(t, lines[1], "tls: ClientHello to 192.0.2.1:443 unanswered with chrome, retrying with "+chromeWithout)
+		require.Contains(t, lines[2], "tls: "+chromeWithout+" is answered where chrome was not; it is used from now on")
 
 		dial = newDial()
-		require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
+		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 		dial.answered(0x1301)
 		require.Empty(t, warnings.take())
 
 		// the clone of a transport shares what was learned
-		require.Equal(t, "firefox", attemptName(t, newDialOf(config.Clone()), "192.0.2.10"))
+		require.Equal(t, chromeWithout, attemptName(t, newDialOf(config.Clone()), "192.0.2.10"))
 
 		// another local address begins with what was chosen for the server
 		dial = newDial()
-		require.Equal(t, "firefox", attemptName(t, dial, "198.51.100.7"))
+		require.Equal(t, chromeWithout, attemptName(t, dial, "198.51.100.7"))
 		dial = newDial()
-		require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
+		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 
-		// Nothing is answered any more. firefox has worked here: twice; chrome has not: once;
+		// Nothing is answered any more. The second one has worked here: twice; firefox has not: once;
 		// the first candidate: twice. Four handshakes, and the dial ends.
+		lost(t, dial)
+		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 		lost(t, dial)
 		require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 		lost(t, dial)
 		require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
-		lost(t, dial)
-		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 		again, err := dial.unanswered(fallbackServer)
 		require.False(t, again)
-		require.ErrorContains(t, err, "ClientHello unanswered with "+chromeWithout)
+		require.ErrorContains(t, err, "ClientHello unanswered with chrome")
 		lines = warnings.take()
 		require.Len(t, lines, 4)
-		require.Contains(t, lines[0], "unanswered with firefox, trying it once more")
-		require.Contains(t, lines[1], "unanswered with firefox, retrying with chrome")
-		require.Contains(t, lines[2], "unanswered with chrome, retrying with "+chromeWithout)
-		require.Contains(t, lines[3], "unanswered with "+chromeWithout+", the next connection tries it once more")
+		require.Contains(t, lines[0], "unanswered with "+chromeWithout+", trying it once more")
+		require.Contains(t, lines[1], "unanswered with "+chromeWithout+", retrying with firefox")
+		require.Contains(t, lines[2], "unanswered with firefox, retrying with chrome")
+		require.Contains(t, lines[3], "unanswered with chrome, the next connection tries it once more")
 
 		dial = newDial()
-		require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+		require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 		again, err = dial.unanswered(fallbackServer)
 		require.False(t, again)
-		require.ErrorContains(t, err, "ClientHello unanswered with all of "+chromeWithout+", firefox, chrome")
+		require.ErrorContains(t, err, "ClientHello unanswered with all of chrome, "+chromeWithout+", firefox")
 		lines = warnings.take()
 		require.Len(t, lines, 1)
-		require.Contains(t, lines[0], "tls: ClientHello to 192.0.2.1:443 unanswered with all of "+chromeWithout+", firefox, chrome; the fallback rests for 30s, firefox is used: it worked here last")
+		require.Contains(t, lines[0], "tls: ClientHello to 192.0.2.1:443 unanswered with all of chrome, "+chromeWithout+", firefox; the fallback rests for 30s, "+chromeWithout+" is used: it worked here last")
 		require.False(t, strings.Contains(lines[0], "tls.spoof"))
 		for range 2 {
 			dial = newDial()
 			name, watched = attemptWatched(t, dial, "192.0.2.10")
-			require.Equal(t, "firefox", name)
+			require.Equal(t, chromeWithout, name)
 			require.False(t, watched, "while the fallback rests a connection is made as without it")
 			dial.answered(0x1301)
 		}
@@ -481,12 +550,12 @@ func TestUTLSFallbackProbe(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	require.ErrorIs(t, newDialOf(config).ready(cancelled, fallbackServer), context.Canceled)
-	// the probe goes on to firefox, which is answered
-	require.Equal(t, chromeWithout, attemptName(t, first, "192.0.2.10"))
+	// the probe goes on to the second one, which is answered
+	require.Equal(t, "chrome", attemptName(t, first, "192.0.2.10"))
+	lost(t, first)
+	require.Equal(t, "chrome", attemptName(t, first, "192.0.2.10"))
 	lost(t, first)
 	require.Equal(t, chromeWithout, attemptName(t, first, "192.0.2.10"))
-	lost(t, first)
-	require.Equal(t, "firefox", attemptName(t, first, "192.0.2.10"))
 	first.answered(0x1301)
 	first.done()
 	select {
@@ -496,7 +565,7 @@ func TestUTLSFallbackProbe(t *testing.T) {
 		t.Fatal("the second dial is not let go")
 	}
 	require.False(t, second.(*utlsFallbackDial).probe)
-	require.Equal(t, "firefox", attemptName(t, second, "192.0.2.10"))
+	require.Equal(t, chromeWithout, attemptName(t, second, "192.0.2.10"))
 	// known now: nobody waits
 	third := newDialOf(config)
 	require.False(t, waiting(readyLater(third)))
@@ -508,7 +577,7 @@ func TestUTLSFallbackProbe(t *testing.T) {
 	second = newDialOf(config)
 	secondReady = readyLater(second)
 	require.True(t, waiting(secondReady))
-	require.Equal(t, chromeWithout, attemptName(t, first, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, first, "192.0.2.10"))
 	first.done()
 	require.False(t, waiting(secondReady))
 	require.True(t, second.(*utlsFallbackDial).probe)
@@ -522,13 +591,13 @@ func TestUTLSFallbackProbe(t *testing.T) {
 	second = newDialOf(config)
 	secondReady = readyLater(second)
 	require.True(t, waiting(secondReady))
-	require.Equal(t, chromeWithout, attemptName(t, first, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, first, "192.0.2.10"))
+	lost(t, first)
+	require.Equal(t, "chrome", attemptName(t, first, "192.0.2.10"))
 	lost(t, first)
 	require.Equal(t, chromeWithout, attemptName(t, first, "192.0.2.10"))
 	lost(t, first)
 	require.Equal(t, "firefox", attemptName(t, first, "192.0.2.10"))
-	lost(t, first)
-	require.Equal(t, "chrome", attemptName(t, first, "192.0.2.10"))
 	again, err := first.unanswered(fallbackServer)
 	require.False(t, again)
 	require.ErrorContains(t, err, "unanswered with all of")
@@ -563,9 +632,9 @@ func TestUTLSFallbackProbe(t *testing.T) {
 }
 
 // A REALITY server since Xray-core v26.9.8 answers the ClientHello without the
-// X25519MLKEM768 key share as a stranger's, with the certificate of its target. The failure
-// names the ClientHello, and the fallback goes on with firefox at once: also when the first
-// candidate has worked, as with a server that was updated since. A ClientHello with the key share
+// X25519MLKEM768 key share, which randomized and edge begin with, as a stranger's, with the
+// certificate of its target. The failure names the ClientHello, and the fallback goes on with
+// firefox at once: also when the first candidate has worked, as with a server that was updated since. A ClientHello with the key share
 // is left for a stranger's answer as well: a server of up to v25.4.30 gives it once its target takes
 // X25519MLKEM768.
 func TestUTLSFallbackRealityRefused(t *testing.T) {
@@ -615,14 +684,15 @@ func TestUTLSFallbackRealityRefused(t *testing.T) {
 	}
 	ctx := context.Background()
 	var stranger *realityStrangerError
-	const refusal = "reality verification failed, possibly because of the uTLS fingerprint " + chromeWithout + ": REALITY servers since Xray-core v26.9.8 reject a Client Hello without an X25519MLKEM768 key share; or because of a wrong public_key, short_id or server_name"
+	const randomizedWithout = "randomized without X25519MLKEM768"
+	const refusal = "reality verification failed, possibly because of the uTLS fingerprint " + randomizedWithout + ": REALITY servers since Xray-core v26.9.8 reject a Client Hello without an X25519MLKEM768 key share; or because of a wrong public_key, short_id or server_name"
 
 	// a newer server: the first candidate is refused, firefox is tried at once
-	client("chrome")
+	client("randomized")
 	dial := newDialOf(config)
 	first := attempt(dial)
 	require.True(t, first.uClient.noMLKEM)
-	require.Equal(t, realityHello{name: chromeWithout, classic: true, followed: true}, first.hello)
+	require.Equal(t, realityHello{name: randomizedWithout, classic: true, followed: true}, first.hello)
 	err := asStranger(first)
 	require.ErrorAs(t, err, &stranger)
 	require.True(t, strings.HasPrefix(err.Error(), refusal+": x509: "), err.Error())
@@ -630,7 +700,7 @@ func TestUTLSFallbackRealityRefused(t *testing.T) {
 	require.True(t, dial.failed(ctx, fallbackServer, err))
 	lines := warnings.take()
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "tls: the handshake with 192.0.2.1:443 refused "+chromeWithout+", retrying with firefox: REALITY servers since Xray-core v26.9.8 reject a Client Hello without an X25519MLKEM768 key share")
+	require.Contains(t, lines[0], "tls: the handshake with 192.0.2.1:443 refused "+randomizedWithout+", retrying with firefox: REALITY servers since Xray-core v26.9.8 reject a Client Hello without an X25519MLKEM768 key share")
 	firefoxID, err := uTLSClientHelloID("firefox")
 	require.NoError(t, err)
 	second := attempt(dial)
@@ -640,14 +710,14 @@ func TestUTLSFallbackRealityRefused(t *testing.T) {
 	dial.answered(0x1301)
 	require.Equal(t, "firefox", attemptName(t, newDialOf(config), "192.0.2.10"))
 	// the configuration itself is as it was
-	require.Equal(t, realityHello{name: "chrome"}, config.(*RealityClientConfig).hello)
+	require.Equal(t, realityHello{name: "randomized"}, config.(*RealityClientConfig).hello)
 	require.False(t, config.(*RealityClientConfig).uClient.noMLKEM)
 
 	// an older server takes the first candidate; when it is updated, the first candidate is
 	// left at the first refusal, though it has worked
-	client("chrome")
+	client("randomized")
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, randomizedWithout, attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	require.Empty(t, warnings.take(), "the first candidate answered is told at the info level")
 	dial = newDialOf(config)
@@ -658,24 +728,26 @@ func TestUTLSFallbackRealityRefused(t *testing.T) {
 
 	// with the key share too, a stranger's answer moves the fallback on, whatever worked before
 	client("firefox")
-	dial = newDialOf(config)
-	require.Equal(t, "firefox without X25519MLKEM768", attemptName(t, dial, "192.0.2.10"))
-	require.True(t, dial.failed(ctx, fallbackServer, &realityStrangerError{E.New("reality verification failed")}))
-	configured := attempt(dial)
-	require.Equal(t, firefoxID, configured.uClient.id)
-	require.False(t, configured.hello.classic)
-	err = asStranger(configured)
-	require.ErrorIs(t, err, ErrRealityVerification)
-	require.False(t, errors.As(err, &stranger))
-	dial.answered(0x1301)
-	dial = newDialOf(config)
-	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
-	warnings.take()
-	require.True(t, dial.failed(ctx, fallbackServer, err))
-	lines = warnings.take()
-	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "refused firefox, retrying with firefox without X25519MLKEM768: REALITY servers up to Xray-core v25.4.30 reject a Client Hello with an X25519MLKEM768 key share when their target takes it")
-	require.Equal(t, "firefox without X25519MLKEM768", attemptName(t, dial, "192.0.2.10"))
+	for _, worked := range []bool{false, true} {
+		dial = newDialOf(config)
+		configured := attempt(dial)
+		require.Equal(t, firefoxID, configured.uClient.id)
+		require.False(t, configured.uClient.noMLKEM)
+		require.False(t, configured.hello.classic)
+		if !worked {
+			dial.answered(0x1301)
+			continue
+		}
+		err = asStranger(configured)
+		require.ErrorIs(t, err, ErrRealityVerification)
+		require.False(t, errors.As(err, &stranger))
+		warnings.take()
+		require.True(t, dial.failed(ctx, fallbackServer, err))
+		lines = warnings.take()
+		require.Len(t, lines, 1)
+		require.Contains(t, lines[0], "refused firefox, retrying with firefox without X25519MLKEM768: REALITY servers up to Xray-core v25.4.30 reject a Client Hello with an X25519MLKEM768 key share when their target takes it")
+		require.Equal(t, "firefox without X25519MLKEM768", attemptName(t, dial, "192.0.2.10"))
+	}
 
 	// A configured fingerprint without the key share is the first candidate as it is, and a
 	// refusal moves it on to firefox.
@@ -699,7 +771,7 @@ func attemptAndFail(t *testing.T, dial fingerprintDial, err error) error {
 }
 
 // A ClientHello that fails in another way before it has completed a handshake is left, the
-// first candidate too (it is not the configured fingerprint); one that has worked stays
+// first candidate too; one that has worked stays
 // through such a failure, as without the fallback. A handshake that waited out its whole
 // time ends the dial.
 func TestUTLSFallbackLeavesWhatFails(t *testing.T) {
@@ -710,68 +782,68 @@ func TestUTLSFallbackLeavesWhatFails(t *testing.T) {
 	ctx := context.Background()
 
 	dial := newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	require.True(t, dial.failed(ctx, fallbackServer, refused), "the first candidate, never answered, is left")
 	first := warnings.take()
 	require.Len(t, first, 1)
-	require.Contains(t, first[0], "failed with "+chromeWithout+" (remote error: tls: handshake failure), retrying with firefox")
-	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
+	require.Contains(t, first[0], "failed with chrome (remote error: tls: handshake failure), retrying with "+chromeWithout)
+	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 	// once answered here it stays through such a failure
 	config, warnings = fallbackClient(t, "chrome", false)
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	require.False(t, dial.failed(ctx, fallbackServer, refused), "a candidate that has worked fails as without the fallback")
 	warnings.take()
 
 	config, warnings = fallbackClient(t, "chrome", false)
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	lost(t, dial)
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
 	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
-	lost(t, dial)
-	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 	warnings.take()
 	// a dial its caller has given up tells nothing
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	other := newDialOf(config)
-	require.Equal(t, "firefox", attemptName(t, other, "192.0.2.10"))
+	require.Equal(t, chromeWithout, attemptName(t, other, "192.0.2.10"))
 	require.False(t, other.failed(cancelled, fallbackServer, context.Canceled))
 	require.Empty(t, warnings.take())
 	// answered and refused: the next one
 	require.True(t, dial.failed(ctx, fallbackServer, refused))
 	lines := warnings.take()
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "tls: the handshake with 192.0.2.1:443 failed with firefox (remote error: tls: handshake failure), retrying with chrome")
-	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	require.Contains(t, lines[0], "tls: the handshake with 192.0.2.1:443 failed with "+chromeWithout+" (remote error: tls: handshake failure), retrying with firefox")
+	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	lines = warnings.take()
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "tls: chrome is answered where "+chromeWithout+" was not; it is used from now on")
+	require.Contains(t, lines[0], "tls: firefox is answered where chrome was not; it is used from now on")
 
 	// A handshake that waited out its whole time moves the path on, and the dial ends there:
 	// it is not made longer by one more such wait.
 	config, warnings = fallbackClient(t, "chrome", false)
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	lost(t, dial)
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
 	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
-	lost(t, dial)
-	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 	warnings.take()
 	require.False(t, dial.failed(ctx, fallbackServer, E.Cause(context.DeadlineExceeded, "tls handshake")))
 	lines = warnings.take()
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "failed with firefox (tls handshake: context deadline exceeded), the next connection tries chrome")
+	require.Contains(t, lines[0], "failed with "+chromeWithout+" (tls handshake: context deadline exceeded), the next connection tries firefox")
 	// a list of which a part went unanswered and a part was refused says so
 	dial = newDialOf(config)
-	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 	require.False(t, dial.failed(ctx, fallbackServer, refused))
 	lines = warnings.take()
-	require.Contains(t, lines[len(lines)-1], "tls: none of "+chromeWithout+", firefox, chrome got through to 192.0.2.1:443 (1 unanswered, 2 refused; chrome: remote error: tls: handshake failure); the fallback rests for 30s, chrome is used as configured")
+	require.Contains(t, lines[len(lines)-1], "tls: none of chrome, "+chromeWithout+", firefox got through to 192.0.2.1:443 (1 unanswered, 2 refused; firefox: remote error: tls: handshake failure); the fallback rests for 30s, chrome is used as configured")
 }
 
 // A candidate whose ClientHello went unanswered and is answered on the next connection may
@@ -784,17 +856,17 @@ func TestUTLSFallbackAnsweredAgain(t *testing.T) {
 	config, warnings := fallbackClient(t, "chrome", false)
 
 	dial := newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	lines := warnings.take()
 	require.Len(t, lines, 2)
-	require.Contains(t, lines[1], "tls: "+chromeWithout+" is answered after its ClientHello was not: a loss on the way, or something that does not choose by the ClientHello; the fallback rests for 200ms")
+	require.Contains(t, lines[1], "tls: chrome is answered after its ClientHello was not: a loss on the way, or something that does not choose by the ClientHello; the fallback rests for 200ms")
 	for range 3 {
 		dial = newDialOf(config)
 		name, watched := attemptWatched(t, dial, "192.0.2.10")
-		require.Equal(t, chromeWithout, name)
+		require.Equal(t, "chrome", name)
 		require.False(t, watched)
 		// what happens to a connection that is not watched changes nothing
 		dial.answered(0x1301)
@@ -806,12 +878,12 @@ func TestUTLSFallbackAnsweredAgain(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 	dial = newDialOf(config)
 	name, watched := attemptWatched(t, dial, "192.0.2.10")
-	require.Equal(t, chromeWithout, name)
+	require.Equal(t, "chrome", name)
 	require.True(t, watched)
 	lost(t, dial)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
-	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	warnings.take()
 }
@@ -829,20 +901,20 @@ func TestUTLSFallbackRests(t *testing.T) {
 	wholeList := func() string {
 		dial := newDialOf(config)
 		name, watched := attemptWatched(t, dial, "192.0.2.10")
-		require.Equal(t, firefoxWithout, name)
+		require.Equal(t, "firefox", name)
 		require.True(t, watched)
 		lost(t, dial)
-		require.Equal(t, firefoxWithout, attemptName(t, dial, "192.0.2.10"))
-		lost(t, dial)
 		require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
+		lost(t, dial)
+		require.Equal(t, firefoxWithout, attemptName(t, dial, "192.0.2.10"))
 		again, err := dial.unanswered(fallbackServer)
 		require.False(t, again)
-		require.ErrorContains(t, err, "ClientHello unanswered with all of "+firefoxWithout+", firefox")
+		require.ErrorContains(t, err, "ClientHello unanswered with all of firefox, "+firefoxWithout)
 		lines := warnings.take()
 		require.Len(t, lines, 3)
 		return lines[2]
 	}
-	require.Contains(t, wholeList(), "unanswered with all of "+firefoxWithout+", firefox; the fallback rests for 400ms, firefox is used as configured")
+	require.Contains(t, wholeList(), "unanswered with all of firefox, "+firefoxWithout+"; the fallback rests for 400ms, firefox is used as configured")
 	for range 3 {
 		dial := newDialOf(config)
 		name, watched := attemptWatched(t, dial, "192.0.2.10")
@@ -851,7 +923,7 @@ func TestUTLSFallbackRests(t *testing.T) {
 	}
 	// another local address is another network: it has its own list
 	name, watched := attemptWatched(t, newDialOf(config), "198.51.100.7")
-	require.Equal(t, firefoxWithout, name)
+	require.Equal(t, "firefox", name)
 	require.True(t, watched)
 	time.Sleep(450 * time.Millisecond)
 	require.Contains(t, wholeList(), "the fallback rests for 800ms")
@@ -964,54 +1036,54 @@ func TestUTLSFallbackCache(t *testing.T) {
 	config, _ := fallbackClientIn(t, ctx, "chrome", true)
 	dial := newDialOf(config)
 	require.NoError(t, dial.ready(ctx, fallbackServer))
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	lost(t, dial)
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
 	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
-	lost(t, dial)
-	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	dial.done()
-	key, entry := cache.wait(t, "firefox")
+	key, entry := cache.wait(t, chromeWithoutSaved)
 	require.Equal(t, "chrome example.org 192.0.2.1:443", key)
-	require.Equal(t, "firefox", entry.choice)
+	require.Equal(t, chromeWithoutSaved, entry.choice)
 	require.WithinDuration(t, time.Now(), entry.at, time.Minute)
 
-	// made again: it begins with firefox, and nobody waits for a probe
+	// made again: it begins with the choice, and nobody waits for a probe
 	config, _ = fallbackClientIn(t, ctx, "chrome", true)
 	dial = newDialOf(config)
 	require.NoError(t, dial.ready(ctx, fallbackServer))
 	require.False(t, dial.(*utlsFallbackDial).probe)
 	name, watched := attemptWatched(t, dial, "192.0.2.10")
-	require.Equal(t, "firefox", name)
+	require.Equal(t, chromeWithout, name)
 	require.True(t, watched)
 	dial.answered(0x1301)
 
 	// The choice gets old while the client runs: one dial tries the first candidate, the
-	// others go on with firefox. Unanswered: the dial goes on with firefox, the choice is
-	// kept for another day.
+	// others go on with the choice. Unanswered: the dial goes on with it too, it is kept for
+	// another day.
 	path := dial.(*utlsFallbackDial).path
 	path.chosen = time.Now().Add(-25 * time.Hour)
 	recheck := newDialOf(config)
 	require.NoError(t, recheck.ready(ctx, fallbackServer))
-	require.Equal(t, chromeWithout, attemptName(t, recheck, "192.0.2.10"))
-	require.Equal(t, "firefox", attemptName(t, newDialOf(config), "192.0.2.10"), "only one dial checks")
+	require.Equal(t, "chrome", attemptName(t, recheck, "192.0.2.10"))
+	require.Equal(t, chromeWithout, attemptName(t, newDialOf(config), "192.0.2.10"), "only one dial checks")
 	lost(t, recheck)
-	require.Equal(t, "firefox", attemptName(t, recheck, "192.0.2.10"))
+	require.Equal(t, chromeWithout, attemptName(t, recheck, "192.0.2.10"))
 	recheck.answered(0x1301)
 	recheck.done()
-	_, entry = cache.wait(t, "firefox")
-	require.Equal(t, "firefox", entry.choice)
+	_, entry = cache.wait(t, chromeWithoutSaved)
+	require.Equal(t, chromeWithoutSaved, entry.choice)
 	require.WithinDuration(t, time.Now(), entry.at, time.Minute)
 	require.WithinDuration(t, time.Now(), path.chosen, time.Minute)
 	// answered: the first candidate is used from now on
 	path.chosen = time.Now().Add(-25 * time.Hour)
 	recheck = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, recheck, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, recheck, "192.0.2.10"))
 	recheck.answered(0x1301)
 	recheck.done()
-	require.Equal(t, chromeWithout, attemptName(t, newDialOf(config), "192.0.2.10"))
-	_, entry = cache.wait(t, chromeWithout)
-	require.Equal(t, chromeWithout, entry.choice)
+	require.Equal(t, "chrome", attemptName(t, newDialOf(config), "192.0.2.10"))
+	_, entry = cache.wait(t, "chrome")
+	require.Equal(t, "chrome", entry.choice)
 
 	// box.New registers the cache file after it has made the outbounds: it is found at the
 	// first dial
@@ -1021,15 +1093,15 @@ func TestUTLSFallbackCache(t *testing.T) {
 	dial = newDialOf(config)
 	require.NoError(t, dial.ready(late, fallbackServer))
 	require.False(t, dial.(*utlsFallbackDial).probe)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 
 	// a choice older than a day is not read: the client made again probes
-	require.NoError(t, cache.StoreUTLSChoice(key, "firefox", time.Now().Add(-25*time.Hour)))
+	require.NoError(t, cache.StoreUTLSChoice(key, chromeWithoutSaved, time.Now().Add(-25*time.Hour)))
 	config, _ = fallbackClientIn(t, ctx, "chrome", true)
 	dial = newDialOf(config)
 	require.NoError(t, dial.ready(ctx, fallbackServer))
 	require.True(t, dial.(*utlsFallbackDial).probe)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	dial.done()
 }
 
@@ -1080,16 +1152,16 @@ func TestUTLSFallbackWithSpoof(t *testing.T) {
 	config, err := NewClient(context.Background(), logger, "192.0.2.1", options)
 	require.NoError(t, err)
 	dial := newDialOf(config)
-	for _, name := range []string{chromeWithout, chromeWithout, "firefox"} {
+	for _, name := range []string{"chrome", "chrome", chromeWithout} {
 		require.Equal(t, name, attemptName(t, dial, "192.0.2.10"))
 		lost(t, dial)
 	}
-	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
 	again, err := dial.unanswered(fallbackServer)
 	require.False(t, again)
 	require.ErrorContains(t, err, "; tls.spoof is enabled and may be the cause")
 	lines := warnings.take()
-	require.Contains(t, lines[len(lines)-1], "unanswered with all of "+chromeWithout+", firefox, chrome; tls.spoof is enabled and may be the cause; the fallback rests for 30s, chrome is used as configured")
+	require.Contains(t, lines[len(lines)-1], "unanswered with all of chrome, "+chromeWithout+", firefox; tls.spoof is enabled and may be the cause; the fallback rests for 30s, chrome is used as configured")
 }
 
 // A line that repeats is written once in a while, then with the number of times it came.
@@ -1138,27 +1210,27 @@ func TestUTLSFallbackStores(t *testing.T) {
 	config, _ := fallbackClientIn(t, ctx, "chrome", false)
 	dial := newDialOf(config)
 	require.NoError(t, dial.ready(ctx, fallbackServer))
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	dial.answered(0x1301)
 	dial.done()
-	cache.wait(t, chromeWithout)
-	// another local address, where the first candidate goes unanswered: firefox
+	cache.wait(t, "chrome")
+	// another local address, where the first candidate goes unanswered: the second one
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "198.51.100.7"))
+	require.Equal(t, "chrome", attemptName(t, dial, "198.51.100.7"))
+	lost(t, dial)
+	require.Equal(t, "chrome", attemptName(t, dial, "198.51.100.7"))
 	lost(t, dial)
 	require.Equal(t, chromeWithout, attemptName(t, dial, "198.51.100.7"))
-	lost(t, dial)
-	require.Equal(t, "firefox", attemptName(t, dial, "198.51.100.7"))
 	dial.answered(0x1301)
 	// kept once the next dial there has not got through with the first one either
 	time.Sleep(20 * time.Millisecond)
-	cache.wait(t, chromeWithout)
+	cache.wait(t, "chrome")
 	dial = newDialOf(config)
-	require.Equal(t, chromeWithout, attemptName(t, dial, "198.51.100.7"))
+	require.Equal(t, "chrome", attemptName(t, dial, "198.51.100.7"))
 	lost(t, dial)
-	require.Equal(t, "firefox", attemptName(t, dial, "198.51.100.7"))
+	require.Equal(t, chromeWithout, attemptName(t, dial, "198.51.100.7"))
 	dial.answered(0x1301)
-	cache.wait(t, "firefox")
+	cache.wait(t, chromeWithoutSaved)
 	writes := cache.writeCount()
 	require.Equal(t, 2, writes)
 	for range 5 {
@@ -1181,13 +1253,13 @@ func TestUTLSFallbackStores(t *testing.T) {
 	config, _ = fallbackClientIn(t, ctx, "chrome", false)
 	dial = newDialOf(config)
 	require.NoError(t, dial.ready(ctx, fallbackServer))
-	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
+	lost(t, dial)
+	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
 	require.Equal(t, chromeWithout, attemptName(t, dial, "192.0.2.10"))
 	lost(t, dial)
 	require.Equal(t, "firefox", attemptName(t, dial, "192.0.2.10"))
-	lost(t, dial)
-	require.Equal(t, "chrome", attemptName(t, dial, "192.0.2.10"))
 	again, err := dial.unanswered(fallbackServer)
 	require.False(t, again)
 	require.Error(t, err)
@@ -1235,33 +1307,33 @@ func TestUTLSFallbackDoubt(t *testing.T) {
 			dial.done()
 		}
 		client()
-		next(chromeWithout)
-		cache.wait(t, chromeWithout)
+		next("chrome")
+		cache.wait(t, "chrome")
 		// the path is gone for as long as two ClientHellos take
-		next(chromeWithout, chromeWithout, "firefox")
+		next("chrome", "chrome", chromeWithout)
 		time.Sleep(20 * time.Millisecond)
-		cache.wait(t, chromeWithout)
-		next(chromeWithout)
-		next(chromeWithout)
-		cache.wait(t, chromeWithout)
+		cache.wait(t, "chrome")
+		next("chrome")
+		next("chrome")
+		cache.wait(t, "chrome")
 		// the same again within the day: another one is used until the choice is old
-		next(chromeWithout, chromeWithout, "firefox")
-		cache.wait(t, "firefox")
-		next("firefox")
+		next("chrome", "chrome", chromeWithout)
+		cache.wait(t, chromeWithoutSaved)
+		next(chromeWithout)
 
 		// the path lets the first one through no more
 		client()
+		next("chrome")
+		next("chrome", "chrome", chromeWithout)
+		next("chrome", chromeWithout)
 		next(chromeWithout)
-		next(chromeWithout, chromeWithout, "firefox")
-		next(chromeWithout, "firefox")
-		next("firefox")
 
-		cache.wait(t, "firefox")
+		cache.wait(t, chromeWithoutSaved)
 
 		// nothing had worked
 		client()
-		next(chromeWithout, chromeWithout, "firefox")
-		next("firefox")
+		next("chrome", "chrome", chromeWithout)
+		next(chromeWithout)
 	}
 }
 
@@ -1288,10 +1360,10 @@ func TestUTLSFallbackServersWithoutAES(t *testing.T) {
 		flags       byte
 		told        string
 	}{
-		{"chrome", []string{chromeWithoutChaCha}, 0, chromeWithout},
-		{"chrome", []string{chromeWithoutChaCha, chromeChaCha}, adapter.DetectRefused, "chrome"},
-		{"chrome", []string{chromeWithoutChaCha, chromeChaCha, chromeWithout + sealedWithChaCha}, 0, chromeWithout},
-		{"chrome", []string{chromeWithoutChaCha, chromeChaCha, chromeWithout + sealedWithChaCha, chromeWithout + withAESFirst}, 0, chromeWithout},
+		{"chrome", []string{chromeChaCha}, 0, "chrome"},
+		{"chrome", []string{chromeChaCha, chromeWithout + sealedWithChaCha}, 0, chromeWithout},
+		{"chrome", []string{chromeChaCha, chromeWithout + sealedWithChaCha, chromeWithoutChaCha}, 0, chromeWithout},
+		{"chrome", []string{chromeChaCha, chromeWithout + sealedWithChaCha, chromeWithoutChaCha, chromeWithout + withAESFirst}, 0, chromeWithout},
 		{"edge", []string{edgeChaCha, "edge" + sealedWithChaCha}, 0, "edge"},
 		{"edge", []string{edgeChaCha, "edge" + sealedWithChaCha, "edge159 (ChaCha20-Poly1305 first)"}, adapter.DetectRefused, "edge159"},
 		{"randomized", []string{"randomized without X25519MLKEM768 (ChaCha20-Poly1305 first)", firefoxChaCha}, adapter.DetectRefused, "firefox"},
@@ -1314,7 +1386,7 @@ func TestUTLSFallbackServersWithoutAES(t *testing.T) {
 		entry := outcomeOf(t, cache, writerOf(config))
 		require.Equal(t, testCase.flags, entry.flags, testCase.walk)
 		require.Equal(t, testCase.told, entry.fingerprint)
-		cache.wait(t, testCase.walk[len(testCase.walk)-1])
+		cache.wait(t, dial.fallback.choiceName(len(testCase.walk)-1))
 	}
 }
 
@@ -1423,7 +1495,7 @@ func TestUTLSFallbackOffWithoutAES(t *testing.T) {
 		off, on     string
 	}{
 		{"chrome", chromeChaCha + ", chrome" + sealedWithChaCha + ", chrome" + withAESFirst,
-			chromeWithoutChaCha + ", " + chromeChaCha + ", " + chromeWithout + sealedWithChaCha + ", " + chromeWithout + withAESFirst},
+			chromeChaCha + ", " + chromeWithout + sealedWithChaCha + ", " + chromeWithoutChaCha + ", " + chromeWithout + withAESFirst},
 		{"edge", edgeChaCha + ", edge" + sealedWithChaCha + ", edge" + withAESFirst,
 			edgeChaCha + ", edge" + sealedWithChaCha + ", edge159 (ChaCha20-Poly1305 first), edge" + withAESFirst},
 		{"randomized", "randomized (ChaCha20-Poly1305 first), randomized" + sealedWithChaCha + ", randomized" + withAESFirst,

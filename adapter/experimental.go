@@ -83,10 +83,12 @@ const (
 	// DetectNoAnswer: TCP connects, and no ClientHello tried got an answer. Any completed
 	// handshake clears it.
 	DetectNoAnswer byte = 1 << 0
-	// DetectRefused: the first candidate of the fingerprint fallback, a ClientHello without an
-	// X25519MLKEM768 key share, was answered as a stranger's and a later candidate completed the
-	// handshake: a REALITY server since Xray-core v26.9.8. Informational (the server is new), not
-	// a block. It stays until the first candidate completes a handshake.
+	// DetectRefused: the first candidate of the fingerprint fallback, where that is a ClientHello
+	// without an X25519MLKEM768 key share (edge, ios, qq, safari, a random that has drawn Safari,
+	// randomized), was answered as a stranger's and a later candidate completed the handshake: a
+	// REALITY server since Xray-core v26.9.8. Informational (the server is new), not a block. It stays
+	// until the first candidate completes a handshake. The other fingerprints begin with the key share,
+	// which such a server takes.
 	DetectRefused byte = 1 << 1
 	// DetectFailed: the server answered, and the handshake did not complete. Any completed
 	// handshake clears it.

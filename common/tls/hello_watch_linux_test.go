@@ -228,9 +228,10 @@ func cipherSuitesLength(t *testing.T, fingerprint string) uint16 {
 }
 
 // A path that drops the large ClientHellos, those with the X25519MLKEM768 key share, as the
-// Russian DPI does with chrome under a burst of connections: the first candidate of the
-// fallback (chrome without the key share) gets through at once. Without the fallback the
-// same dial waits for its handshake timeout.
+// Russian DPI did with Chrome 133 under a burst of connections: the dial gets through with the second
+// candidate of the fallback (chrome without the key share) after two lost ClientHellos of the first,
+// and the dials after it begin with that one. Without the fallback the same dial waits for its
+// handshake timeout.
 func TestIntegrationFingerprintFallbackLargeHello(t *testing.T) {
 	setFallback(t, true)
 	quietLog(t)
@@ -248,7 +249,18 @@ func TestIntegrationFingerprintFallbackLargeHello(t *testing.T) {
 	t.Logf("the dial took %d ms", time.Since(start).Milliseconds())
 	echoPing(t, conn)
 	conn.Close()
-	require.Empty(t, warnings.take(), "no ClientHello went unanswered")
+	lines := warnings.take()
+	require.Len(t, lines, 3)
+	require.Contains(t, lines[0], "unanswered with chrome, trying it once more")
+	require.Contains(t, lines[1], "unanswered with chrome, retrying with "+chromeWithout)
+	require.Contains(t, lines[2], chromeWithout+" is answered where chrome was not")
+	start = time.Now()
+	conn, err = NewDialer(wrappingDialer{}, config).DialTLSContext(context.Background(), destination)
+	require.NoError(t, err)
+	t.Logf("the second dial took %d ms", time.Since(start).Milliseconds())
+	echoPing(t, conn)
+	conn.Close()
+	require.Empty(t, warnings.take())
 	require.Equal(t, chromeWithout, attemptName(t, newDialOf(config), "127.0.0.1"))
 
 	setFallback(t, false)
@@ -262,8 +274,8 @@ func TestIntegrationFingerprintFallbackLargeHello(t *testing.T) {
 }
 
 // A path that drops the ClientHello of chrome whatever its key shares: the dial gets through
-// with firefox after two lost ClientHellos of the first candidate, and the dials after it
-// begin with firefox.
+// with firefox after two lost ClientHellos of the first candidate and one of the second, and the
+// dials after it begin with firefox.
 func TestIntegrationFingerprintFallback(t *testing.T) {
 	setFallback(t, true)
 	quietLog(t)
@@ -290,10 +302,11 @@ func TestIntegrationFingerprintFallback(t *testing.T) {
 	echoPing(t, conn)
 	conn.Close()
 	lines := warnings.take()
-	require.Len(t, lines, 3)
-	require.Contains(t, lines[0], "unanswered with "+chromeWithout+", trying it once more")
-	require.Contains(t, lines[1], "unanswered with "+chromeWithout+", retrying with firefox")
-	require.Contains(t, lines[2], "firefox is answered where "+chromeWithout+" was not")
+	require.Len(t, lines, 4)
+	require.Contains(t, lines[0], "unanswered with chrome, trying it once more")
+	require.Contains(t, lines[1], "unanswered with chrome, retrying with "+chromeWithout)
+	require.Contains(t, lines[2], "unanswered with "+chromeWithout+", retrying with firefox")
+	require.Contains(t, lines[3], "firefox is answered where chrome was not")
 
 	start = time.Now()
 	conn, err = dialer.DialTLSContext(context.Background(), destination)
