@@ -65,11 +65,11 @@ Private key passphrase.
 
 #### host_key
 
-Host key. Accept any if empty.
+Host key. Accept any if empty; a warning in the log then names the key of the server.
 
 #### host_key_algorithms
 
-Host key algorithms.
+Host key algorithms. If empty, those of the keys in `host_key` are used, or the default values without it.
 
 #### client_version
 

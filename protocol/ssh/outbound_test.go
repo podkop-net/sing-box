@@ -2,7 +2,11 @@ package ssh
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"io"
 	"net"
 	"strings"
@@ -13,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	M "github.com/sagernet/sing/common/metadata"
@@ -750,5 +755,69 @@ func TestHostKeyWarning(t *testing.T) {
 		outbound.hostKey = []ssh.PublicKey{second.PublicKey()}
 		connect()
 		require.Len(t, logger.warnings("host_key"), 2)
+	})
+}
+
+// A server with keys of three types, one of them in host_key: that one is asked for and passes, a
+// server without it is refused.
+func TestHostKeyOfSeveral(t *testing.T) {
+	ed25519Key := testHostKey(t)
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ecdsaSigner, err := ssh.NewSignerFromKey(ecdsaKey)
+	require.NoError(t, err)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	rsaSigner, err := ssh.NewSignerFromKey(rsaKey)
+	require.NoError(t, err)
+	for _, key := range []ssh.Signer{ed25519Key, ecdsaSigner, rsaSigner} {
+		t.Run(key.PublicKey().Type(), func(t *testing.T) {
+			options := option.SSHOutboundOptions{
+				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 22},
+				HostKey:       []string{string(ssh.MarshalAuthorizedKey(key.PublicKey()))},
+			}
+			created, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "ssh", options)
+			require.NoError(t, err)
+			outbound := created.(*Outbound)
+			synctest.Test(t, func(t *testing.T) {
+				server := newTestServer(t, ecdsaSigner, rsaSigner, ed25519Key)
+				defer server.end()
+				outbound.dialer = server
+				conn, err := open(outbound, "echo.test", patient)
+				require.NoError(t, err)
+				require.True(t, echoes(conn))
+			})
+			synctest.Test(t, func(t *testing.T) {
+				server := newTestServer(t, testHostKey(t))
+				defer server.end()
+				outbound.dialer = server
+				_, err := open(outbound, "echo.test", patient)
+				require.Error(t, err)
+			})
+		})
+	}
+}
+
+// An old key of one type and the present key of another in host_key: the server is asked for the type
+// it was asked for without the list, and passes.
+func TestHostKeyOfBefore(t *testing.T) {
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ecdsaSigner, err := ssh.NewSignerFromKey(ecdsaKey)
+	require.NoError(t, err)
+	options := option.SSHOutboundOptions{ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 22}}
+	for _, key := range []ssh.Signer{testHostKey(t), ecdsaSigner} {
+		options.HostKey = append(options.HostKey, string(ssh.MarshalAuthorizedKey(key.PublicKey())))
+	}
+	created, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "ssh", options)
+	require.NoError(t, err)
+	outbound := created.(*Outbound)
+	synctest.Test(t, func(t *testing.T) {
+		server := newTestServer(t, ecdsaSigner, testHostKey(t))
+		defer server.end()
+		outbound.dialer = server
+		conn, err := open(outbound, "echo.test", patient)
+		require.NoError(t, err)
+		require.True(t, echoes(conn))
 	})
 }

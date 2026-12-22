@@ -65,11 +65,11 @@ SSH 用户, 默认使用 root。
 
 #### host_key
 
-主机密钥，留空接受所有。
+主机密钥，留空接受所有，并在日志中警告服务器出示的密钥。
 
 #### host_key_algorithms
 
-主机密钥算法。
+主机密钥算法，留空使用 `host_key` 中各密钥的算法；`host_key` 也为空时使用默认值。
 
 #### client_version
 

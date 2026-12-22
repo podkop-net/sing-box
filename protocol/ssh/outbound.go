@@ -123,6 +123,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			}
 			outbound.hostKey = append(outbound.hostKey, key)
 		}
+		if len(outbound.hostKeyAlgorithms) == 0 {
+			outbound.hostKeyAlgorithms = hostKeyAlgorithms(outbound.hostKey)
+		}
 	}
 	return outbound, nil
 }
