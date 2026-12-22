@@ -269,7 +269,7 @@ func TestPaddingSchemeOfTheServer(t *testing.T) {
 		"-1 in 32 bits":       lines("4294967295-4294967295"),
 		"over a frame":        lines("65536-65536"),
 		"over 1 MiB":          lines("1048577-1048577"),
-		"1 MiB":               lines("1048576-1048576"),
+		"1 MiB in all":        "stop=8\n1=262144-262144\n3=262144-262144\n5=262144-262144",
 		"zero":                lines("0-0"),
 		"negative":            lines("-500--100") + "\n1=-5",
 		"reversed":            lines("500-100"),
@@ -306,6 +306,34 @@ func TestPaddingSchemeOfTheServer(t *testing.T) {
 				require.Zero(t, server.unknown.Load(), "frames the server does not know")
 			})
 		}
+	}
+}
+
+// A scheme of 500 records of 1 MiB for each packet: the session that would send them ends at
+// the limit, the request that waits for it fails at once, and nothing of the session stays.
+func TestPaddingLimit(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprint("late ", late), func(t *testing.T) {
+			scheme := []byte(lines(strings.TrimSuffix(strings.Repeat("1048576-1048576,", 500), ",")))
+			server := &testServer{scheme: scheme}
+			if late {
+				server = &testServer{lateScheme: scheme}
+			}
+			newTestServer(t, server)
+			outbound := newTestOutbound(t, server)
+			link := newWebServer(t)
+			startAt := time.Now()
+			var failed int
+			for range 5 {
+				if request(t, outbound, link) != nil {
+					failed++
+				}
+			}
+			require.LessOrEqual(t, server.waste.Load(), int64(server.sessions.Load())<<20, "bytes of padding")
+			require.NotZero(t, failed)
+			require.Less(t, time.Since(startAt), 5*time.Second)
+			require.Eventually(t, func() bool { return server.open.Load() == 0 }, 5*time.Second, 10*time.Millisecond, "sessions left")
+		})
 	}
 }
 

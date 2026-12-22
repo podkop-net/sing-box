@@ -125,7 +125,7 @@ func (h *Outbound) dialOut(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &linkedConn{Conn: conn}, nil
+	return &linkedConn{Conn: &sessionConn{Conn: conn}}, nil
 }
 
 func (h *Outbound) MultiplexEnabled() bool {
