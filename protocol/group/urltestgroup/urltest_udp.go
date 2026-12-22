@@ -2,6 +2,8 @@ package urltestgroup
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -321,9 +323,42 @@ func (g *URLTestGroup) udpTest(tag string, member adapter.Outbound) int {
 		g.logger.Debug("outbound ", tag, ": UDP still does not get through: ", err)
 		return udpTestFailed
 	}
-	g.logger.Warn("outbound ", tag, ": UDP does not get through (", err, "): the UDP of the group goes by the other outbounds")
-	g.requestUpdateCheck()
+	// selected here and not in the background: the line tells what the selection came to
+	g.performUpdateCheck()
+	g.logger.Warn("outbound ", tag, ": UDP does not get through (", err, "): ", g.udpGoes())
 	return udpTestFailed
+}
+
+// udpGoes tells where the UDP of the group goes after the selection, for the log line of a member
+// whose UDP was found down: through the outbounds whose UDP is not known to be down, or, when none
+// is left, on through the choice as it is. A fallback does not take it then: a fallback is for a
+// group none of whose outbounds answers (selectUDP).
+func (g *URLTestGroup) udpGoes() string {
+	var members []adapter.Outbound
+	if b := g.balance.Load(); b != nil {
+		b.access.Lock()
+		members = slices.Clone(b.udp)
+		b.access.Unlock()
+	}
+	if selected := g.selectedOutboundUDP.Load(); len(members) == 0 && selected != nil {
+		members = []adapter.Outbound{selected}
+	}
+	var through, down []string
+	for _, member := range members {
+		if g.udpDown(group.RealTag(member, N.NetworkUDP)) {
+			down = append(down, member.Tag())
+		} else {
+			through = append(through, member.Tag())
+		}
+	}
+	switch {
+	case len(through) > 0:
+		return "the UDP of the group goes through " + strings.Join(through, ", ")
+	case len(down) > 0:
+		return "the group has no outbound left whose UDP gets through, its UDP goes on through " + strings.Join(down, ", ")
+	default:
+		return "the group has no outbound for UDP"
+	}
 }
 
 // roundUDP follows a round: the flows of the member UDP goes through are looked at (they

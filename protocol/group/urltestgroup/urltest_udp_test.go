@@ -323,3 +323,51 @@ func TestUDPTestOption(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, servers)
 }
+
+// The line of a member whose UDP was found down tells where the UDP of the group goes after it:
+// through another outbound, or on through the same one when no other carries UDP. A fallback does
+// not take it.
+func TestUDPDownLineTellsWhereUDPGoes(t *testing.T) {
+	stand := newUDPStand(t)
+	logged := func(group *URLTestGroup) *restLog {
+		output := new(restLog)
+		factory := log.NewDefaultFactory(context.Background(), log.Formatter{BaseTime: time.Now(), DisableColors: true}, output, "", nil, false)
+		factory.SetLevel(log.LevelInfo)
+		require.NoError(t, factory.Start())
+		t.Cleanup(func() { factory.Close() })
+		group.logger = factory.NewLogger("urltest")
+		return output
+	}
+	stand.a.up.Store(false)
+	output := logged(stand.group)
+	require.Equal(t, udpTestFailed, stand.group.udpTest("a", stand.a))
+	_, udp := selectedTags(stand.group)
+	require.Equal(t, "b", udp, "selected before the line is written")
+	require.Equal(t, 1, output.count("outbound a: UDP does not get through ("))
+	require.Equal(t, 1, output.count("): the UDP of the group goes through b\n"))
+	// a balance: its members for UDP but the one that is down
+	stand.group.balance.Store(&balancer{udp: []adapter.Outbound{stand.a, stand.b}})
+	require.Equal(t, "the UDP of the group goes through b", stand.group.udpGoes())
+	stand.group.balance.Store(nil)
+
+	// b too: it goes on by the choice for TCP
+	stand.b.up.Store(false)
+	require.Equal(t, udpTestFailed, stand.group.udpTest("b", stand.b))
+	_, udp = selectedTags(stand.group)
+	require.Equal(t, "a", udp)
+	require.Equal(t, 1, output.count("outbound b: UDP does not get through ("))
+	require.Equal(t, 1, output.count("): the group has no outbound left whose UDP gets through, its UDP goes on through a\n"))
+
+	// one outbound and a fallback that carries UDP
+	alone := &udpMember{testMember: newTestMember(C.TypeSOCKS, "alone", dialRefused), target: stand.a.target}
+	fallback := newTestMember(C.TypeDirect, "direct", dialWorking)
+	_, group := newTestFallbackGroup(t, "http://www.example.com/generate_204", "", []adapter.Outbound{alone}, members(fallback), map[string]uint16{"alone": 20, "direct": 10})
+	t.Cleanup(func() { _ = group.Close() })
+	group.udpServers = stand.group.udpServers
+	group.udpTimeout = 300 * time.Millisecond
+	output = logged(group)
+	require.Equal(t, udpTestFailed, group.udpTest("alone", alone))
+	_, udp = selectedTags(group)
+	require.Equal(t, "alone", udp)
+	require.Equal(t, 1, output.count("): the group has no outbound left whose UDP gets through, its UDP goes on through alone\n"))
+}
