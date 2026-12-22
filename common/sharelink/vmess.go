@@ -171,7 +171,15 @@ func (d *decoder) vmessOptions(user string, server option.ServerOptions, alterID
 		AlterId:       alterID,
 	}
 	switch packetEncoding := d.first("packetencoding", "packet-encoding"); packetEncoding {
-	case "", "none":
+	case "":
+		// sing-box sends the UDP of a VMess outbound that names no encoding to one
+		// destination, the first of the socket, as VMess itself does. The client of Xray
+		// uses XUDP, and mihomo gives it to every VMess link that names nothing. A link that
+		// sets the option by its path has said what it wants, "" (none) too.
+		if _, named := d.query["sb.packet_encoding"]; !named {
+			options.PacketEncoding = "xudp"
+		}
+	case "none":
 	case "packet":
 		options.PacketEncoding = "packetaddr"
 	default:

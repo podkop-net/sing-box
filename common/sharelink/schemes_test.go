@@ -113,7 +113,7 @@ func TestSchemes(t *testing.T) {
 		},
 		"vmess of Marzban: gRPC with type none, an IPv6 address in brackets": {
 			"vmess://" + b64(`{"add": "[2001:db8::10]", "aid": "0", "host": "", "id": "`+testUUID+`", "net": "grpc", "path": "svc", "port": 443, "ps": "m", "scy": "auto", "tls": "tls", "type": "none", "v": "2"}`),
-			`{"type":"vmess","tag":"m","server":"2001:db8::10","server_port":443,"uuid":"` + testUUID + `","security":"auto","tls":{"enabled":true,"utls":{"enabled":true,"fingerprint":"chrome"}},"transport":{"type":"grpc","service_name":"svc"}}`, nil,
+			`{"type":"vmess","tag":"m","server":"2001:db8::10","server_port":443,"uuid":"` + testUUID + `","security":"auto","packet_encoding":"xudp","tls":{"enabled":true,"utls":{"enabled":true,"fingerprint":"chrome"}},"transport":{"type":"grpc","service_name":"svc"}}`, nil,
 		},
 		"tuic": {
 			"tuic://" + testUUID + ":pass%3Aword@example.org:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=s.example.org&allow_insecure=1&disable_sni=1&reduce_rtt=1&heartbeat_interval=10#t",
@@ -122,22 +122,22 @@ func TestSchemes(t *testing.T) {
 		},
 		"vmess of v2rayN, ws with TLS": {
 			"vmess://" + b64(`{"v":"2","ps":"имя","add":"example.org","port":"443","id":"`+testUUID+`","aid":"0","scy":"auto","net":"ws","type":"none","host":"h.example.org","path":"/ws?ed=2048","tls":"tls","sni":"s.example.org","alpn":"http/1.1","fp":"firefox"}`),
-			`{"type":"vmess","tag":"имя","server":"example.org","server_port":443,"uuid":"` + testUUID + `","security":"auto",
+			`{"type":"vmess","tag":"имя","server":"example.org","server_port":443,"uuid":"` + testUUID + `","security":"auto","packet_encoding":"xudp",
 			"tls":{"enabled":true,"server_name":"s.example.org","utls":{"enabled":true,"fingerprint":"firefox"}},
 			"transport":{"type":"ws","path":"/ws","headers":{"Host":"h.example.org"},"max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}}`, nil,
 		},
 		"vmess of v2rayN, numbers as numbers, grpc": {
 			"vmess://" + b64url(`{"v":2,"ps":"g","add":"192.0.2.1","port":8443,"id":"`+testUUID+`","aid":1,"net":"grpc","type":"multi","path":"svc","tls":""}`),
-			`{"type":"vmess","tag":"g","server":"192.0.2.1","server_port":8443,"uuid":"` + testUUID + `","security":"auto","alter_id":1,"transport":{"type":"grpc","service_name":"svc"}}`,
+			`{"type":"vmess","tag":"g","server":"192.0.2.1","server_port":8443,"uuid":"` + testUUID + `","security":"auto","alter_id":1,"packet_encoding":"xudp","transport":{"type":"grpc","service_name":"svc"}}`,
 			[]string{"the gRPC mode multi is not supported, gun is used"},
 		},
 		"vmess of v2rayN, tcp with an HTTP header": {
 			"vmess://" + b64(`{"ps":"h","add":"192.0.2.1","port":"80","id":"`+testUUID+`","scy":"aes-128-gcm","net":"tcp","type":"http","host":"a.example.org","path":"/"}`),
-			`{"type":"vmess","tag":"h","server":"192.0.2.1","server_port":80,"uuid":"` + testUUID + `","security":"aes-128-gcm","transport":{"type":"http","host":"a.example.org","path":"/"}}`, nil,
+			`{"type":"vmess","tag":"h","server":"192.0.2.1","server_port":80,"uuid":"` + testUUID + `","security":"aes-128-gcm","packet_encoding":"xudp","transport":{"type":"http","host":"a.example.org","path":"/"}}`, nil,
 		},
 		"vmess as a URL": {
 			"vmess://" + testUUID + "@example.org:443?type=httpupgrade&security=tls&encryption=chacha20-poly1305&host=h.example.org&path=%2Fu&alterId=0#u",
-			`{"type":"vmess","tag":"u","server":"example.org","server_port":443,"uuid":"` + testUUID + `","security":"chacha20-poly1305",
+			`{"type":"vmess","tag":"u","server":"example.org","server_port":443,"uuid":"` + testUUID + `","security":"chacha20-poly1305","packet_encoding":"xudp",
 			"tls":{"enabled":true,"utls":{"enabled":true,"fingerprint":"chrome"}},"transport":{"type":"httpupgrade","host":"h.example.org","path":"/u"}}`, nil,
 		},
 		"http proxy": {

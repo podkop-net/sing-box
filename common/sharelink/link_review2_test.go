@@ -196,3 +196,34 @@ func TestOpenEndedPortRanges(t *testing.T) {
 	_, _, err := Decode("hysteria2://p@example.org:443?sb.server_ports=3000%3A2000")
 	require.ErrorContains(t, err, "invalid port in the list of ports")
 }
+
+// UDP of a VMess link: XUDP when the link names no packet encoding, in both of its forms;
+// what it names stays, "none" too. Without an encoding sing-box sends every packet of a
+// socket to the first destination.
+func TestVMessPacketEncoding(t *testing.T) {
+	t.Parallel()
+	const url = "vmess://" + testUUID + "@example.org:443?security=tls"
+	for link, written := range map[string]string{
+		"vmess://" + b64(`{"add":"example.org","port":"443","id":"`+testUUID+`","net":"ws","tls":"tls"}`): "xudp",
+		"vmess://" + b64(`{"add":"example.org","port":443,"id":"`+testUUID+`","aid":64}`):                 "xudp",
+		url:                                    "xudp",
+		url + "&packetEncoding=":               "xudp",
+		url + "&packetEncoding=xudp":           "xudp",
+		url + "&packetEncoding=none":           "",
+		url + "&packetEncoding=packet":         "packetaddr",
+		url + "&packet-encoding=packetaddr":    "packetaddr",
+		url + "&sb.packet_encoding=packetaddr": "packetaddr",
+		url + "&sb.packet_encoding=xudp":       "xudp",
+		url + "&sb.packet_encoding=":           "",
+	} {
+		outbound, warnings, err := Decode(link)
+		require.NoError(t, err, link)
+		require.Equal(t, written, optionsOf[option.VMessOutboundOptions](t, outbound).PacketEncoding, link)
+		require.Empty(t, warnings, link)
+	}
+	// a link that names both: the path wins, and that is told
+	outbound, warnings, err := Decode(url + "&packetEncoding=xudp&sb.packet_encoding=packetaddr")
+	require.NoError(t, err)
+	require.Equal(t, "packetaddr", optionsOf[option.VMessOutboundOptions](t, outbound).PacketEncoding)
+	require.Equal(t, []string{"sb.packet_encoding replaces what the link sets otherwise"}, warnings)
+}
