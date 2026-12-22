@@ -58,6 +58,8 @@ type Outbound struct {
 	dial      *sessionDial
 	closeIdle bool
 	closed    bool
+
+	hostKeysSeen []string // the fingerprints the log has told of
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SSHOutboundOptions) (adapter.Outbound, error) {
@@ -265,6 +267,7 @@ func (s *Outbound) connect(ctx context.Context) (session *session, err error) {
 		HostKeyAlgorithms: s.hostKeyAlgorithms,
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 			if len(s.hostKey) == 0 {
+				s.warnHostKey(key)
 				return nil
 			}
 			serverKey := key.Marshal()

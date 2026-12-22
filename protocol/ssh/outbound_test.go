@@ -716,3 +716,39 @@ func TestBadDestination(t *testing.T) {
 		require.True(t, echoes(conn))
 	})
 }
+
+// Without host_key the log tells once of each key the server shows.
+func TestHostKeyWarning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, second := testHostKey(t), testHostKey(t)
+		server := newTestServer(t, first)
+		defer server.end()
+		outbound, logger := newTestOutbound(server)
+		connect := func() {
+			conn, err := open(outbound, "echo.test", patient)
+			require.NoError(t, err)
+			require.True(t, echoes(conn))
+			outbound.InterfaceUpdated(context.Background())
+			time.Sleep(time.Second)
+		}
+		connect()
+		connect()
+		warnings := logger.warnings("host_key")
+		require.Len(t, warnings, 1)
+		require.Contains(t, warnings[0], ssh.FingerprintSHA256(first.PublicKey()))
+		require.Contains(t, warnings[0], strings.TrimSpace(string(ssh.MarshalAuthorizedKey(first.PublicKey()))))
+
+		server.config = &ssh.ServerConfig{NoClientAuth: true}
+		server.config.AddHostKey(second)
+		connect()
+		connect()
+		warnings = logger.warnings("another key than before")
+		require.Len(t, warnings, 1)
+		require.Contains(t, warnings[0], ssh.FingerprintSHA256(second.PublicKey()))
+		require.Len(t, logger.warnings("host_key"), 2)
+
+		outbound.hostKey = []ssh.PublicKey{second.PublicKey()}
+		connect()
+		require.Len(t, logger.warnings("host_key"), 2)
+	})
+}
