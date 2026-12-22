@@ -45,7 +45,7 @@ func TestHellosAsBrowsersSendThem(t *testing.T) {
 			id, err := uTLSClientHelloID(test.name)
 			require.NoError(t, err)
 			for range 16 {
-				uConn, err := newUClient(nil, &utls.Config{ServerName: "www.example.com"}, id, false, false)
+				uConn, err := newUClient(nil, &utls.Config{ServerName: "www.example.com"}, id, suitesOfFingerprint, false)
 				require.NoError(t, err)
 				require.NoError(t, uConn.BuildHandshakeState())
 				raw := uConn.HandshakeState.Hello.Raw

@@ -40,8 +40,21 @@ func (d *defaultDialer) dialFallback(ctx context.Context, destination M.Socksadd
 	var fallback fingerprintDial
 	// the configuration of this dial: DialTLSContext retries an ECH rejection with a clone that
 	// carries the server's ECH configuration, and the candidates are made of it
-	if fallbackConfig, hasFallback := baseConfig.(fingerprintFallbackConfig); hasFallback && !tunnel {
-		fallback = fallbackConfig.fingerprintDial()
+	if fallbackConfig, hasFallback := baseConfig.(fingerprintFallbackConfig); hasFallback {
+		fallback = fallbackConfig.fingerprintDial(tunnel)
+	}
+	watches := fallback != nil && fallback.watches()
+	// Without the watch nothing else records the outcome for the block detector: of the whole
+	// dial, not of each ClientHello a server refused on the way. Only for a direct dial: a
+	// handshake through a detour times out on the tunnel, not on the server's path, so recording
+	// it would feed the detector a false failure.
+	record := func(err error) {
+		if watches || tunnel {
+			return
+		}
+		if recorder, ok := d.config.(detectRecorder); ok {
+			recorder.recordDetectOutcome(ctx, destination, err)
+		}
 	}
 	if tunnel {
 		if spoofing, canSpoof := d.config.(spoofingConfig); canSpoof && spoofing.spoofs() {
@@ -70,25 +83,20 @@ func (d *defaultDialer) dialFallback(ctx context.Context, destination M.Socksadd
 		)
 		if fallback != nil {
 			config, searching = fallback.attempt(conn)
-			// watched whether the search follows the attempt or rests
+		}
+		if watches {
+			// whether the search follows the attempt or rests
 			watch = watchClientHello(conn)
 		}
 		tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
 		unanswered := watch.stop()
-		if fallback == nil && !tunnel {
-			// the fallback is off, so nothing else records the outcome for the block detector.
-			// Only for a direct dial: a handshake through a detour times out on the tunnel, not
-			// on the server's path, so recording it would feed the detector a false failure.
-			if recorder, ok := d.config.(detectRecorder); ok {
-				recorder.recordDetectOutcome(ctx, destination, err)
-			}
-		}
 		// a handshake that completed in the instant the watch gave the connection up has
 		// a closed socket under it
 		if err == nil && !unanswered {
 			if fallback != nil {
-				fallback.answered()
+				fallback.answered(tlsConn.ConnectionState().CipherSuite)
 			}
+			record(nil)
 			return withReadWait(tlsConn), nil
 		}
 		// after a failed REALITY verification the connection belongs to the request a browser
@@ -111,11 +119,13 @@ func (d *defaultDialer) dialFallback(ctx context.Context, destination M.Socksadd
 		// clone of the configuration that carries the server's ECH configuration
 		var echErr *tls.ECHRejectionError
 		if errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
+			record(err)
 			return nil, err
 		}
 		if fallback != nil && fallback.failed(ctx, destination, err) {
 			continue
 		}
+		record(err)
 		return nil, err
 	}
 }

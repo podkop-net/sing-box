@@ -132,20 +132,22 @@ func TestSpoofThroughDetour(t *testing.T) {
 }
 
 // askedConfig is a client configuration that counts how many dials asked it for the
-// fingerprint fallback.
+// fingerprint fallback of a connection to the server itself.
 type askedConfig struct {
 	Config
 	asked *atomic.Int32
 }
 
-func (c askedConfig) fingerprintDial() fingerprintDial {
-	c.asked.Add(1)
+func (c askedConfig) fingerprintDial(tunnel bool) fingerprintDial {
+	if !tunnel {
+		c.asked.Add(1)
+	}
 	return nil
 }
 
-// The fingerprint fallback is not used inside the connection of a proxy outbound: the
-// first flight on that socket is not the ClientHello of this client. Through a detour to
-// a direct outbound, and without a detour, it is.
+// The client is told that a dial goes inside the connection of a proxy outbound: the first
+// flight on that socket is not its ClientHello. Through a detour to a direct outbound, and
+// without a detour, it is.
 func TestFallbackThroughDetour(t *testing.T) {
 	outbounds, _, _ := newDetours()
 	destination := M.ParseSocksaddrHostPort("192.0.2.1", 443)

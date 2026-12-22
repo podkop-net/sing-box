@@ -250,9 +250,11 @@ type OutboundECHOptions struct {
 type OutboundUTLSOptions struct {
 	Enabled     bool   `json:"enabled,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty" enum:"chrome_psk,chrome_psk_shuffle,chrome_padding_psk_shuffle,chrome_pq,chrome_pq_psk,chrome,firefox,edge,safari,360,qq,ios,android,random,randomized"`
-	// how the fingerprints chrome and edge order their cipher suites: as the browser on
-	// this CPU (auto; with REALITY as on a CPU with AES hardware), or as on a CPU with or
-	// without AES hardware whatever the CPU and the protocol
+	// how the fingerprints chrome, edge, firefox and randomized order their cipher suites:
+	// auto as the browser does on this CPU (randomized as the process drew it, ChaCha20-Poly1305
+	// first without AES hardware), aes_first and chacha20_first as on a CPU with or without AES
+	// hardware whatever the CPU; the other fingerprints have one order. random is one of those
+	// with such a hello where ChaCha20-Poly1305 comes first. See common/tls/utls_cipher_order.go.
 	CipherOrder string `json:"cipher_order,omitempty" enum:"auto,aes_first,chacha20_first"`
 }
 

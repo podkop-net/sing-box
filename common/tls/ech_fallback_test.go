@@ -56,7 +56,7 @@ func (c echRejectedConfig) Client(conn net.Conn) (Conn, error) {
 	return echRejectedConn{}, nil
 }
 
-func (c echRejectedConfig) fingerprintDial() fingerprintDial {
+func (c echRejectedConfig) fingerprintDial(tunnel bool) fingerprintDial {
 	*c.asked = append(*c.asked, c.name)
 	return c.fallback
 }
@@ -69,8 +69,9 @@ type iteratingFallback struct {
 }
 
 func (f *iteratingFallback) ready(ctx context.Context, destination M.Socksaddr) error { return nil }
+func (f *iteratingFallback) watches() bool                                            { return true }
 func (f *iteratingFallback) done()                                                    {}
-func (f *iteratingFallback) answered()                                                {}
+func (f *iteratingFallback) answered(cipherSuite uint16)                              {}
 
 func (f *iteratingFallback) attempt(conn net.Conn) (Config, bool) {
 	f.attempts++

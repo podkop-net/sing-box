@@ -13,9 +13,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	"math/big"
 	"net"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 	"testing/cryptotest"
 	"time"
@@ -25,6 +29,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	utls "github.com/metacubex/utls"
 	"github.com/stretchr/testify/require"
@@ -88,12 +93,12 @@ func isGREASE(value uint16) bool {
 
 // buildHello returns the Client Hello of a fingerprint, made from one and the same random
 // stream every time.
-func buildHello(t *testing.T, name string, chachaFirst bool) []byte {
+func buildHello(t *testing.T, name string, order suiteOrder) []byte {
 	t.Helper()
 	id, err := uTLSClientHelloID(name)
 	require.NoError(t, err, name)
 	cryptotest.SetGlobalRandom(t, 20261205)
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com", NextProtos: []string{"h2", "http/1.1"}}, id, chachaFirst, false)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com", NextProtos: []string{"h2", "http/1.1"}}, id, order, false)
 	require.NoError(t, err, name)
 	require.NoError(t, uConn.BuildHandshakeState(), name)
 	return uConn.HandshakeState.Hello.Raw
@@ -108,9 +113,9 @@ func TestChromeHelloWithoutAESHardware(t *testing.T) {
 	// as TestNewUClientHelloUnchanged: a key share must not read, at random, one byte more
 	t.Setenv("GODEBUG", "cryptocustomrand=0")
 	for _, name := range []string{"chrome", "edge", "chrome_pq", "edge159"} {
-		desktop := buildHello(t, name, false)
-		require.True(t, bytes.Equal(desktop, buildHello(t, name, false)), "%s: the test is not deterministic", name)
-		router := buildHello(t, name, true)
+		desktop := buildHello(t, name, suitesOfFingerprint)
+		require.True(t, bytes.Equal(desktop, buildHello(t, name, suitesOfFingerprint)), "%s: the test is not deterministic", name)
+		router := buildHello(t, name, suitesChaChaFirst)
 		require.Equal(t, len(desktop), len(router), "%s: the length of the hello", name)
 
 		suites, extensions := parseHello(t, desktop)
@@ -141,68 +146,163 @@ func TestChromeHelloWithoutAESHardware(t *testing.T) {
 	}
 }
 
+// The hello of firefox for a CPU without AES hardware is the recorded one with the first two TLS
+// 1.3 suites in each other's place, as Firefox swaps them (nsNSSIOLayer.cpp): every other byte is
+// that of before. With AES hardware the suites are those of the recording.
+func TestFirefoxHelloWithoutAESHardware(t *testing.T) {
+	t.Setenv("GODEBUG", "cryptocustomrand=0")
+	content, err := os.ReadFile("testdata/hello-firefox162.hex")
+	require.NoError(t, err)
+	recording, err := hex.DecodeString(strings.TrimSpace(string(content)))
+	require.NoError(t, err)
+	recorded, _ := parseHello(t, recording[5:]) // without the record header
+	desktop := buildHello(t, "firefox", suitesOfFingerprint)
+	suites, _ := parseHello(t, desktop)
+	require.Equal(t, recorded, suites)
+	require.True(t, bytes.Equal(desktop, buildHello(t, "firefox", suitesAESFirst)))
+
+	router := buildHello(t, "firefox", suitesChaChaFirst)
+	suites, _ = parseHello(t, router)
+	require.Equal(t, []uint16{0x1303, 0x1301, 0x1302}, suites[:3])
+	require.Equal(t, recorded[3:], suites[3:], "the suites of TLS 1.2 keep their order")
+	require.Equal(t, len(desktop), len(router))
+	// type(1) length(3) version(2) random(32) session(1+32) length(2): the first suite
+	const first = 73
+	require.Equal(t, []byte{0x13, 0x01, 0x13, 0x03}, desktop[first:first+4])
+	require.Equal(t, []byte{0x13, 0x03, 0x13, 0x01}, router[first:first+4])
+	require.True(t, bytes.Equal(desktop[:first], router[:first]))
+	require.True(t, bytes.Equal(desktop[first+4:], router[first+4:]), "nothing else changed")
+}
+
+// randomized puts the asked kind first in every draw, also in one that has dropped the suites of
+// the kind, and is otherwise the hello of the draw; not asked, it is the draw.
+func TestRandomizedHelloOrder(t *testing.T) {
+	aes := []uint16{0x1301, 0x1302}
+	chacha := []uint16{0x1303}
+	kindOf := func(suites []uint16) []uint16 {
+		if slices.Contains(aes, suites[0]) {
+			return aes
+		}
+		return chacha
+	}
+	var drawn, dropped [2]int
+	for range 300 {
+		id := randomizedFingerprint
+		id.Seed, _ = utls.NewPRNGSeed()
+		suitesOf := func(order suiteOrder) []uint16 {
+			spec, err := randomizedSpec(id, nil)
+			require.NoError(t, err)
+			order.apply(spec, id)
+			return spec.CipherSuites
+		}
+		draw := suitesOf(suitesOfFingerprint)
+		spec, err := randomizedSpec(id, nil)
+		require.NoError(t, err)
+		require.Equal(t, spec.CipherSuites, draw, "not asked, it is the draw of uTLS")
+		if slices.Contains(aes, draw[0]) {
+			drawn[0]++
+		} else {
+			drawn[1]++
+		}
+		for n, order := range []suiteOrder{suitesAESFirst, suitesChaChaFirst} {
+			kind := [][]uint16{aes, chacha}[n]
+			suites := suitesOf(order)
+			require.Equal(t, kind, kindOf(suites))
+			sorted, sortedDraw := slices.Sorted(slices.Values(suites)), slices.Sorted(slices.Values(draw))
+			if !slices.ContainsFunc(draw, func(suite uint16) bool { return slices.Contains(kind, suite) }) {
+				dropped[n]++
+				sortedDraw = slices.Sorted(slices.Values(append(sortedDraw, kind[0])))
+			}
+			require.Equal(t, sortedDraw, sorted, "the same suites")
+		}
+	}
+	require.NotZero(t, drawn[0])
+	require.NotZero(t, drawn[1])
+	require.NotZero(t, dropped[1], "no draw without the ChaCha20-Poly1305 suite: the test tells less than it says")
+}
+
 // The other fingerprints have one order on every CPU.
 func TestOtherHellosKeepTheirOrder(t *testing.T) {
 	t.Setenv("GODEBUG", "cryptocustomrand=0")
-	for _, name := range []string{"firefox", "safari", "ios", "qq", "360", "android"} {
-		desktop := buildHello(t, name, false)
-		require.True(t, bytes.Equal(desktop, buildHello(t, name, true)), "%s: the hello changed", name)
+	for _, name := range []string{"safari", "ios", "qq", "360", "android"} {
+		desktop := buildHello(t, name, suitesOfFingerprint)
+		require.True(t, bytes.Equal(desktop, buildHello(t, name, suitesChaChaFirst)), "%s: the hello changed", name)
 	}
 }
 
-func TestChaChaBefore(t *testing.T) {
+// random is one browser for the life of the process; where ChaCha20-Poly1305 comes first it is one
+// that sends such a hello, and the same one when that is what was drawn.
+func TestRandomByCPU(t *testing.T) {
+	require.True(t, suitesByCPU(randomFingerprintByCPU))
+	if suitesByCPU(randomFingerprint) {
+		require.Equal(t, randomFingerprint, randomFingerprintByCPU)
+	}
+	previous := randomFingerprint
+	t.Cleanup(func() { randomFingerprint = previous })
+	randomFingerprint = helloSafari26_3
+	for order, expected := range map[string]utls.ClientHelloID{"aes_first": helloSafari26_3, "chacha20_first": randomFingerprintByCPU} {
+		config, err := NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
+			Enabled: true,
+			UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "random", CipherOrder: order},
+		})
+		require.NoError(t, err)
+		require.Equal(t, expected, config.(*UTLSClientConfig).id, order)
+	}
+}
+
+func TestSuitesBefore(t *testing.T) {
 	suites := []uint16{9, 1, 2, 3, 8, 4, 7}
-	chachaBefore(suites, []uint16{3, 4}, []uint16{1, 2})
-	require.Equal(t, []uint16{9, 3, 4, 1, 8, 2, 7}, suites, "the places stay, ChaCha20 comes first")
+	suitesBefore(suites, []uint16{3, 4}, []uint16{1, 2})
+	require.Equal(t, []uint16{9, 3, 4, 1, 8, 2, 7}, suites, "the places stay, the kind comes first")
 	suites = []uint16{1, 2, 5}
-	chachaBefore(suites, []uint16{3}, []uint16{1, 2})
-	require.Equal(t, []uint16{1, 2, 5}, suites, "a list without the ChaCha20 suite is left as it is")
-	chachaBefore(nil, []uint16{3}, []uint16{1, 2})
+	suitesBefore(suites, []uint16{3}, []uint16{1, 2})
+	require.Equal(t, []uint16{1, 2, 5}, suites, "a list without a suite of the kind is left as it is")
+	suitesBefore(nil, []uint16{3}, []uint16{1, 2})
 }
 
 func TestCipherOrderOption(t *testing.T) {
 	hardware := hasAESGCMHardware
 	t.Cleanup(func() { hasAESGCMHardware = hardware })
+	type orders struct {
+		// of a client, and of a REALITY hello nothing follows
+		order, alone suiteOrder
+	}
+	expectations := map[bool]map[string]orders{
+		true: {
+			"": {suitesOfFingerprint, suitesOfFingerprint}, "auto": {suitesOfFingerprint, suitesOfFingerprint},
+			"aes_first": {suitesAESFirst, suitesAESFirst}, "chacha20_first": {suitesChaChaFirst, suitesChaChaFirst},
+		},
+		// by the CPU, with TLS and with REALITY; a hello nothing follows is one every server takes
+		false: {
+			"": {suitesChaChaFirst, suitesAESFirst}, "auto": {suitesChaChaFirst, suitesAESFirst},
+			"aes_first": {suitesAESFirst, suitesAESFirst}, "chacha20_first": {suitesChaChaFirst, suitesChaChaFirst},
+		},
+	}
 	for _, withHardware := range []bool{true, false} {
 		hasAESGCMHardware = withHardware
+		for option, expected := range expectations[withHardware] {
+			order, alone, err := suiteOrdersOf(option)
+			require.NoError(t, err, option)
+			require.Equal(t, expected, orders{order, alone}, "%q with AES hardware %v", option, withHardware)
+		}
+		// what the client of a configuration is made with, whatever the fallback
 		for _, fallback := range []bool{false, true} {
-			for order, expected := range map[string][2]bool{
-				// for TLS by the CPU; for REALITY by the CPU while the fallback is on (it goes on to
-				// firefox when an old server refuses ChaCha20-Poly1305), else the order of uTLS
-				"": {!withHardware, !withHardware && fallback}, "auto": {!withHardware, !withHardware && fallback},
-				"aes_first": {false, false}, "chacha20_first": {true, true},
-			} {
-				forTLS, forReality, err := chachaFirstOf(order, fallback)
-				require.NoError(t, err, order)
-				require.Equal(t, expected, [2]bool{forTLS, forReality}, "%q with AES hardware %v, fallback %v", order, withHardware, fallback)
+			setFallback(t, fallback)
+			for cipherOrder, expected := range expectations[withHardware] {
+				config, err := NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
+					Enabled: true,
+					UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome", CipherOrder: cipherOrder},
+				})
+				require.NoError(t, err, cipherOrder)
+				client := config.(*UTLSClientConfig)
+				require.Equal(t, expected, orders{client.order, client.orderReality}, cipherOrder)
+				clone := client.Clone().(*UTLSClientConfig)
+				require.Equal(t, expected, orders{clone.order, clone.orderReality}, "the clone, %q", cipherOrder)
 			}
 		}
 	}
-	_, _, err := chachaFirstOf("fastest", true)
+	_, _, err := suiteOrdersOf("fastest")
 	require.ErrorContains(t, err, "unknown uTLS cipher order: fastest")
-	// What the client of a configuration is made with: without the fallback, then with it. With
-	// the fallback on, a REALITY dial it does not follow (through a detour, say) keeps the order
-	// of a client without it: the candidates carry the order of the dials it follows
-	// (TestUTLSFallbackCandidatesWithoutAES).
-	hasAESGCMHardware = false
-	setFallback(t, false)
-	clients := func(expectations map[string][2]bool) {
-		t.Helper()
-		for order, expected := range expectations {
-			config, err := NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
-				Enabled: true,
-				UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome", CipherOrder: order},
-			})
-			require.NoError(t, err, order)
-			client := config.(*UTLSClientConfig)
-			require.Equal(t, expected, [2]bool{client.chachaFirst, client.chachaFirstReality}, order)
-			clone := client.Clone().(*UTLSClientConfig)
-			require.Equal(t, expected, [2]bool{clone.chachaFirst, clone.chachaFirstReality}, "the clone, %q", order)
-		}
-	}
-	clients(map[string][2]bool{"": {true, false}, "auto": {true, false}, "aes_first": {false, false}, "chacha20_first": {true, true}})
-	setFallback(t, true)
-	clients(map[string][2]bool{"": {true, false}, "auto": {true, false}, "aes_first": {false, false}, "chacha20_first": {true, true}})
 	_, err = NewClient(context.Background(), log.NewNOPFactory().NewLogger(""), "example.org", option.OutboundTLSOptions{
 		Enabled: true,
 		UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome", CipherOrder: "fastest"},
@@ -261,6 +361,9 @@ func TestCipherOrderDecidesTheCipher(t *testing.T) {
 	tls12ECDSA := serve(t, ecdsaCertificate, stdtls.VersionTLS12)
 	tls12RSA := serve(t, rsaCertificate, stdtls.VersionTLS12)
 
+	for _, fingerprint := range []string{"firefox", "random", "randomized"} {
+		require.Equal(t, uint16(0x1303), negotiated(t, tls13, fingerprint, "chacha20_first"), fingerprint)
+	}
 	for _, fingerprint := range []string{"chrome", "edge"} {
 		require.Equal(t, uint16(0x1303), negotiated(t, tls13, fingerprint, "chacha20_first"), fingerprint)
 		require.Equal(t, uint16(0xcca9), negotiated(t, tls12ECDSA, fingerprint, "chacha20_first"), fingerprint)
@@ -270,6 +373,8 @@ func TestCipherOrderDecidesTheCipher(t *testing.T) {
 	hasAESGCMHardware = false
 	require.Equal(t, uint16(0x1303), negotiated(t, tls13, "chrome", ""))
 	require.Equal(t, uint16(0x1303), negotiated(t, tls13, "chrome", "auto"))
+	require.Equal(t, uint16(0x1303), negotiated(t, tls13, "firefox", ""))
+	require.Equal(t, uint16(0x1303), negotiated(t, tls13, "randomized", ""))
 	if !hardware {
 		// the server of this test runs on the same CPU: without AES hardware it takes
 		// ChaCha20 whatever the client prefers
@@ -278,9 +383,12 @@ func TestCipherOrderDecidesTheCipher(t *testing.T) {
 	require.Equal(t, uint16(0x1301), negotiated(t, tls13, "chrome", "aes_first"), "the switch off")
 	require.Equal(t, uint16(0xc02b), negotiated(t, tls12ECDSA, "chrome", "aes_first"))
 	require.Equal(t, uint16(0xc02f), negotiated(t, tls12RSA, "chrome", "aes_first"))
-	require.Equal(t, uint16(0x1301), negotiated(t, tls13, "firefox", "chacha20_first"), "firefox has one order")
+	require.Equal(t, uint16(0x1301), negotiated(t, tls13, "firefox", "aes_first"))
+	require.Contains(t, []uint16{0x1301, 0x1302}, negotiated(t, tls13, "randomized", "aes_first"), "the draw orders the two")
+	require.Equal(t, uint16(0x1301), negotiated(t, tls13, "safari", "chacha20_first"), "safari has one order")
 	hasAESGCMHardware = true
 	require.Equal(t, uint16(0x1301), negotiated(t, tls13, "chrome", ""))
+	require.Equal(t, uint16(0x1301), negotiated(t, tls13, "firefox", ""))
 }
 
 func cipherOrderCertificate(t *testing.T, withRSA bool) stdtls.Certificate {
@@ -359,12 +467,12 @@ func firstSuite(t *testing.T, hello []byte) uint16 {
 	return 0
 }
 
-// A REALITY dial through a detour to a proxy outbound is one the fingerprint fallback does not
-// follow: under auto it sends the hello of a client without the fallback, AES-GCM first, which
-// every server takes, also on a CPU without AES hardware; chacha20_first sends
-// ChaCha20-Poly1305 first there too, as asked. A dial through a detour to a direct outbound is
-// followed by the fallback and sends its first candidate, ChaCha20-Poly1305 first.
-func TestRealityOrderThroughDetour(t *testing.T) {
+// A REALITY dial goes on from a hello the server refuses, through a detour to a proxy outbound as
+// to the server itself, so it begins with ChaCha20-Poly1305 first on a CPU without AES hardware. A
+// handshake the dialer does not make (kernel TLS, the credentials of gRPC) has nothing to go on
+// to: under auto it sends AES-GCM first, the order every server takes; chacha20_first sends
+// ChaCha20-Poly1305 first there too, as asked.
+func TestRealityOrderAlone(t *testing.T) {
 	hardware := hasAESGCMHardware
 	t.Cleanup(func() { hasAESGCMHardware = hardware })
 	hasAESGCMHardware = false
@@ -373,26 +481,36 @@ func TestRealityOrderThroughDetour(t *testing.T) {
 	destination := M.ParseSocksaddrHostPort("192.0.2.1", 443)
 	for _, testCase := range []struct {
 		fingerprint, order string
-		throughProxy       uint16
+		dialed, alone      uint16
 	}{
-		{"chrome", "", 0x1301},
-		{"edge", "", 0x1301},
-		{"edge159", "auto", 0x1301},
-		{"chrome", "chacha20_first", 0x1303},
-		{"edge", "chacha20_first", 0x1303},
+		{"chrome", "", 0x1303, 0x1301},
+		{"edge", "", 0x1303, 0x1301},
+		{"edge159", "auto", 0x1303, 0x1301},
+		{"firefox", "", 0x1303, 0x1301},
+		{"chrome", "chacha20_first", 0x1303, 0x1303},
+		{"edge", "chacha20_first", 0x1303, 0x1303},
+		{"edge", "aes_first", 0x1301, 0x1301},
 	} {
 		name := testCase.fingerprint + " " + testCase.order
 		logger, _ := newWarnLogger(t)
 		options := realityOptionsForTest(testCase.fingerprint, true)
 		options.UTLS.CipherOrder = testCase.order
-		config, err := NewClient(context.Background(), logger, "192.0.2.1", options)
-		require.NoError(t, err, name)
-		proxy := helloTarget{hellos: make(chan []byte, 1)}
-		direct := helloDirectTarget{helloTarget{hellos: make(chan []byte, 1)}}
+		proxy := helloTarget{hellos: make(chan []byte, 8)}
+		direct := helloDirectTarget{helloTarget{hellos: make(chan []byte, 8)}}
+		alone := helloTarget{hellos: make(chan []byte, 8)}
 		outbounds := detourOutbounds{outbounds: map[string]adapter.Outbound{"proxy": proxy, "direct": direct}}
-		for detour, target := range map[string]helloTarget{"proxy": proxy, "direct": direct.helloTarget} {
+		for detour, target := range map[string]helloTarget{"proxy": proxy, "direct": direct.helloTarget, "": alone} {
+			config, err := NewClient(context.Background(), logger, "192.0.2.1", options)
+			require.NoError(t, err, name)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_, err = NewDialer(dialer.NewDetour(outbounds, detour, false), config).DialTLSContext(ctx, destination)
+			if detour != "" {
+				_, err = NewDialer(dialer.NewDetour(outbounds, detour, false), config).DialTLSContext(ctx, destination)
+			} else {
+				var conn net.Conn
+				conn, err = alone.DialContext(ctx, N.NetworkTCP, destination)
+				require.NoError(t, err)
+				_, err = ClientHandshake(ctx, conn, config)
+			}
 			cancel()
 			require.Error(t, err, name)
 			var hello []byte
@@ -401,11 +519,11 @@ func TestRealityOrderThroughDetour(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("%s through %s: no ClientHello", name, detour)
 			}
-			expected := testCase.throughProxy
-			if detour == "direct" {
-				expected = 0x1303
+			expected := testCase.dialed
+			if detour == "" {
+				expected = testCase.alone
 			}
-			require.Equal(t, expected, firstSuite(t, hello), "%s through %s", name, detour)
+			require.Equal(t, expected, firstSuite(t, hello), "%s through %q", name, detour)
 		}
 	}
 }

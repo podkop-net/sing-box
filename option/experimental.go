@@ -15,8 +15,11 @@ type ExperimentalOptions struct {
 // whole configuration (podkop-engine): a client with a uTLS fingerprint tries the
 // fingerprint without its X25519MLKEM768 key share, then firefox, then the fingerprint as it
 // is, and keeps the first that the server takes and the path lets through (see
-// common/tls/hello_watch.go). Without the option the environment decides
-// (SING_BOX_UTLS_FALLBACK, any value turns it on). With it the environment is not read.
+// common/tls/hello_watch.go). It does not decide the cipher (utls.cipher_order): off, a REALITY
+// client on a CPU without AES hardware still goes from ChaCha20-Poly1305 first to AES-GCM first
+// with a server that refuses it, with no other change of the fingerprint. Without the option the
+// environment decides (SING_BOX_UTLS_FALLBACK, any value turns it on). With it the environment is
+// not read.
 // Fingerprints is no longer used: it is read so that configurations written for the list
 // of earlier revisions stay valid.
 type UTLSFallbackOptions struct {

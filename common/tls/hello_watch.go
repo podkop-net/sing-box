@@ -48,20 +48,31 @@ import (
 // The fallback is turned on by the option experimental.utls_fallback of the configuration,
 // or else by the environment variable SING_BOX_UTLS_FALLBACK; the list of fingerprints the
 // option may carry is no longer used. It concerns the TLS clients with a uTLS fingerprint,
-// REALITY included, dialed over a TCP socket of the kernel on Linux: not through a detour
-// to a proxy outbound, and not a client with ECH taken from DNS or with kernel TLS, whose
-// configuration is wrapped in another.
+// REALITY included, dialed over a TCP socket of the kernel on Linux: not a client with ECH taken
+// from DNS or with kernel TLS, whose configuration is wrapped in another.
+//
+// A REALITY client whose hello puts ChaCha20-Poly1305 first (a CPU without AES hardware) has its
+// own list, with a hello for the servers of every time (chachaCandidates), since none with that
+// order is taken by all of them. It goes through its list also where a ClientHello cannot be
+// watched, inside the connection of another outbound, and with the option off, there by the
+// orders of the configured fingerprint alone: only a server that refuses a ClientHello moves it
+// on then, no connection waits for another, and none is given up before its time. Every other
+// client is dialed there as by stock sing-box, once, with the fingerprint as configured.
 
 // fingerprintFallbackConfig is a client configuration that can go on with another
 // fingerprint.
 type fingerprintFallbackConfig interface {
 	// fingerprintDial returns the fallback of one dial, nil when the configuration has
-	// none.
-	fingerprintDial() fingerprintDial
+	// none for it. tunnel: the connection is made inside that of another outbound
+	// (throughTunnel).
+	fingerprintDial(tunnel bool) fingerprintDial
 }
 
 // fingerprintDial follows the attempts of one dial.
 type fingerprintDial interface {
+	// watches tells whether the ClientHellos of the dial are watched, and with them all it
+	// meets is told to the block detector. unanswered is asked only then.
+	watches() bool
 	// ready waits, before the connection is made, while another dial tries the
 	// ClientHellos of a server nothing is known of.
 	ready(ctx context.Context, destination M.Socksaddr) error
@@ -71,8 +82,9 @@ type fingerprintDial interface {
 	// search follows the attempt: not while it rests. The ClientHello is watched either
 	// way (dial_fallback.go).
 	attempt(conn net.Conn) (config Config, searching bool)
-	// answered tells that the handshake of the last attempt succeeded.
-	answered()
+	// answered tells that the handshake of the last attempt succeeded, with the cipher suite the
+	// server took.
+	answered(cipherSuite uint16)
 	// unanswered tells that the ClientHello of the last attempt got no acknowledgment.
 	// It reports whether to dial again, and the error of the dial when not. Of an attempt
 	// the search did not follow it asks for none: the dial makes the connection once more

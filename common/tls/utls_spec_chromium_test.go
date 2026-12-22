@@ -100,7 +100,7 @@ func TestChromiumHelloPadding(t *testing.T) {
 			for _, noMLKEM := range []bool{false, true} {
 				// the GREASE ECH payload is drawn among four lengths
 				for range 4 {
-					uConn, err := newUClient(nil, &utls.Config{ServerName: serverName}, id, false, noMLKEM)
+					uConn, err := newUClient(nil, &utls.Config{ServerName: serverName}, id, suitesOfFingerprint, noMLKEM)
 					require.NoError(t, err)
 					require.NoError(t, uConn.BuildHandshakeState())
 					raw := uConn.HandshakeState.Hello.Raw

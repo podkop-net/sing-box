@@ -73,7 +73,7 @@ func answerOnce(t *testing.T, ctx context.Context, config Config) string {
 	defer dial.done()
 	require.NoError(t, dial.ready(ctx, fallbackServer))
 	name := attemptName(t, dial, outcomeLocal)
-	dial.answered()
+	dial.answered(0x1301)
 	return name
 }
 
@@ -150,7 +150,7 @@ func TestDetectOutcomeRefused(t *testing.T) {
 	settled(t, writer)
 	require.Zero(t, cache.outcomeWriteCount(), "refused before anything completed")
 	require.Equal(t, "firefox", attemptName(t, dial, outcomeLocal))
-	dial.answered()
+	dial.answered(0x1301)
 	dial.done()
 	entry := outcomeOf(t, cache, writer)
 	require.Equal(t, adapter.DetectRefused, entry.flags)
@@ -185,8 +185,9 @@ func TestDetectOutcomeRefused(t *testing.T) {
 }
 
 // A saved choice has worked here, so a failure of another kind does not walk the list. A failed
-// verification of it is still a failure of the handshake: the key of the link has changed, and the
-// record says so. The dial goes as it did, and a handshake that completes clears it.
+// verification does: the server may have been replaced by one that takes another ClientHello. When it
+// takes none, the key of the link has changed, and the record says so, once; a handshake that
+// completes clears it.
 func TestDetectOutcomeFailedOnSavedChoice(t *testing.T) {
 	cache := &choiceCache{choices: make(map[string]choiceEntry)}
 	config, ctx := outcomeClient(t, cache)
@@ -194,36 +195,38 @@ func TestDetectOutcomeFailedOnSavedChoice(t *testing.T) {
 	require.NoError(t, dial.ready(ctx, fallbackServer))
 	require.True(t, dial.failed(ctx, fallbackServer, attemptAndFail(t, dial, firstRefused())))
 	require.Equal(t, "firefox", attemptName(t, dial, outcomeLocal))
-	dial.answered()
+	dial.answered(0x1301)
 	dial.done()
 	cache.wait(t, "firefox")
 	require.Equal(t, adapter.DetectRefused, outcomeOf(t, cache, writerOf(config)).flags)
 
 	config, ctx = outcomeClient(t, cache)
 	writer := writerOf(config)
-	failSaved := func(ctx context.Context, err error) {
+	failSaved := func(ctx context.Context, err error, attempts int) {
 		t.Helper()
 		dial := newDialOf(config)
 		defer dial.done()
 		require.NoError(t, dial.ready(context.Background(), fallbackServer))
-		require.False(t, dial.failed(ctx, fallbackServer, attemptAndFail(t, dial, err)), "the dial ends as it did")
+		for attempt := range attempts {
+			require.Equal(t, attempt < attempts-1, dial.failed(ctx, fallbackServer, attemptAndFail(t, dial, err)), attempt)
+		}
 	}
 
 	// another failure says nothing of the key, and a dial its caller gave up nothing at all
-	failSaved(ctx, io.ErrUnexpectedEOF)
+	failSaved(ctx, E.New("remote error: tls: handshake failure"), 1)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	failSaved(canceled, new(realityVerifyError))
+	failSaved(canceled, new(realityVerifyError), 1)
 	settled(t, writer)
 	require.Equal(t, adapter.DetectRefused, outcomeOf(t, cache, writer).flags)
 
-	failSaved(ctx, new(realityVerifyError))
+	failSaved(ctx, new(realityVerifyError), 3)
 	entry := outcomeOf(t, cache, writer)
 	require.Equal(t, adapter.DetectRefused|adapter.DetectFailed, entry.flags)
 	require.Empty(t, entry.fingerprint)
-	// the same state again writes nothing
+	// the same again writes nothing: the search rests, on the saved choice, and one more is tried
 	writes := cache.outcomeWriteCount()
-	failSaved(ctx, new(realityVerifyError))
+	failSaved(ctx, new(realityVerifyError), 2)
 	settled(t, writer)
 	require.Equal(t, writes, cache.outcomeWriteCount())
 
@@ -243,7 +246,7 @@ func TestDetectOutcomeRecoveryWithSavedChoice(t *testing.T) {
 	attemptName(t, dial, outcomeLocal)
 	lost(t, dial)
 	require.Equal(t, "firefox", attemptName(t, dial, outcomeLocal))
-	dial.answered()
+	dial.answered(0x1301)
 	dial.done()
 	cache.wait(t, "firefox")
 	require.Equal(t, "firefox", outcomeOf(t, cache, writerOf(config)).fingerprint)
@@ -284,10 +287,10 @@ func TestDetectOutcomeLeftCandidate(t *testing.T) {
 	attemptName(t, dial, outcomeLocal)
 	lost(t, dial)
 	require.Equal(t, "firefox", attemptName(t, dial, outcomeLocal))
-	dial.answered()
+	dial.answered(0x1301)
 	require.Equal(t, "firefox", outcomeOf(t, cache, writer).fingerprint)
 	writer.failed(time.Now(), adapter.DetectNoAnswer)
-	slow.answered()
+	slow.answered(0x1301)
 	slow.done()
 	entry := outcomeOf(t, cache, writer)
 	require.Zero(t, entry.flags)
@@ -345,18 +348,25 @@ func TestDetectOutcomeWritesOnChange(t *testing.T) {
 	attemptName(t, second, "198.51.100.7")
 	lost(t, second)
 	require.Equal(t, "firefox", attemptName(t, second, "198.51.100.7"))
-	second.answered()
+	second.answered(0x1301)
 	second.done()
 	settled(t, writer)
 	require.Equal(t, 4, cache.outcomeWriteCount())
+	// the next dial there tries the first one again (answered)
+	second = newDialOf(config)
+	require.Equal(t, chromeWithout, attemptName(t, second, "198.51.100.7"))
+	lost(t, second)
+	require.Equal(t, "firefox", attemptName(t, second, "198.51.100.7"))
+	second.answered(0x1301)
+	second.done()
 	for range 5 {
 		dial := newDialOf(config)
 		attemptName(t, dial, outcomeLocal)
-		dial.answered()
+		dial.answered(0x1301)
 		dial.done()
 		dial = newDialOf(config)
 		require.Equal(t, "firefox", attemptName(t, dial, "198.51.100.7"))
-		dial.answered()
+		dial.answered(0x1301)
 		dial.done()
 	}
 	settled(t, writer)

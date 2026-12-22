@@ -23,14 +23,14 @@ var (
 	helloSafari26_3 = utls.ClientHelloID{Client: "Safari", Version: "26.3"}
 )
 
-// newUClient makes the uTLS connection of a fingerprint. chachaFirst: a fingerprint of the
-// Chrome family is the one of a CPU without AES hardware (utls.cipher_order). noMLKEM: the
+// newUClient makes the uTLS connection of a fingerprint. order: how a fingerprint that goes by
+// the CPU orders its cipher suites (utls.cipher_order). noMLKEM: the
 // hello goes without the X25519MLKEM768 group and key share (a candidate of the fingerprint
 // fallback); they leave the specification before its keys are made, so no ML-KEM-768 key
 // and no X25519 key of the hybrid share are generated to be thrown away. A fingerprint
 // without a specification keeps them here: its callers drop them after the first build
 // (dropMLKEM), as before.
-func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chachaFirst bool, noMLKEM bool) (*utls.UConn, error) {
+func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, order suiteOrder, noMLKEM bool) (*utls.UConn, error) {
 	var spec *utls.ClientHelloSpec
 	switch {
 	case id == helloChrome155, id == helloEdge159:
@@ -41,9 +41,6 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chach
 		}
 		// as uTLS has it for a Chrome hello made by ID (the default below)
 		config.PreferSkipResumptionOnNilExtension = true
-		if chachaFirst {
-			orderWithoutAESHardware(spec)
-		}
 	case id == helloFirefox162:
 		spec = firefox162Spec()
 	case id == helloSafari26_3:
@@ -67,10 +64,8 @@ func newUClient(conn net.Conn, config *utls.Config, id utls.ClientHelloID, chach
 		// as uTLS has it for a hello made by ID (the configuration is the caller's copy)
 		config.PreferSkipResumptionOnNilExtension = true
 		spec = &parrot
-		if chachaFirst && ofChromeFamily(id) {
-			orderWithoutAESHardware(spec)
-		}
 	}
+	order.apply(spec, id)
 	if noMLKEM {
 		dropMLKEMFromSpec(spec)
 	}

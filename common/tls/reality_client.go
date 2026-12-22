@@ -41,6 +41,7 @@ import (
 	"github.com/sagernet/sing/service"
 
 	utls "github.com/metacubex/utls"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/net/http2"
 )
@@ -52,10 +53,8 @@ type RealityClientConfig struct {
 	uClient   *UTLSClientConfig
 	publicKey []byte
 	shortID   [8]byte
-	// the name of a uTLS fingerprint without an X25519MLKEM768 key share, otherwise empty
-	classicFingerprint string
-	// that fingerprint is one the fingerprint fallback has gone on to, not the configured one
-	classicFallback bool
+	// what the error of a failed verification names (podkop-engine)
+	hello realityHello
 	// the configured fingerprint name, for the block detector's key when the fallback is off
 	// (podkop-engine); it defaults to "chrome", as the fallback does
 	fingerprint string
@@ -67,12 +66,48 @@ type RealityClientConfig struct {
 // REALITY servers since Xray-core v26.9.8 (XTLS/REALITY@8cdf7bf) take a Client Hello
 // without an X25519MLKEM768 key share for a stranger and pass it on to the target, whose
 // certificate then fails the verification. Older servers accept such a Client Hello, so
-// the fingerprints that carry only X25519 are not refused, but the cause is named.
+// the fingerprints that carry only X25519 are not refused, but the cause is named. So are the
+// others a server has by its age: released servers refused each of these hellos, and a client
+// cannot tell them apart by the refusal (podkop-engine, lab/rperf/r35cha, 2026-12-22).
 const (
 	realityHybridKeyShareNote = "REALITY servers since Xray-core v26.9.8 reject a Client Hello without an X25519MLKEM768 key share"
 	// what to configure in place of such a fingerprint
 	realityHybridKeyShareAdvice = ", use chrome, firefox, safari, random or randomized"
+	realityHybridTargetNote     = "REALITY servers up to Xray-core v25.4.30 reject a Client Hello with an X25519MLKEM768 key share when their target takes it"
+	realityChaChaFirstNote      = "those of Xray-core v1.8.3 to v25.4.30 and sing-box v1.12.0 to v1.12.9 reject ChaCha20-Poly1305 first unless the session ID is sealed with it"
+	realityChaChaSealNote       = "all but Xray-core v1.8.3 to v25.4.30 and sing-box v1.12.0 to v1.12.9 reject a session ID sealed with ChaCha20-Poly1305"
+	// a client a server of any age does not know
+	realityStrangerNote = "a wrong public_key, short_id or server_name"
 )
+
+// realityHello describes the Client Hello of a REALITY client by what a server may take it for a
+// stranger's for (podkop-engine).
+type realityHello struct {
+	// the fingerprint, as configured or as the fallback names its candidate
+	name string
+	// it has no X25519MLKEM768 key share
+	classic bool
+	// it has ChaCha20-Poly1305 first, and its session ID is sealed with ChaCha20-Poly1305
+	chachaFirst bool
+	chachaSeal  bool
+	// the fingerprint fallback goes on to other fingerprints: there is nothing to configure
+	followed bool
+}
+
+// refusedBy says which servers reject the Client Hello.
+func (h realityHello) refusedBy() string {
+	servers := realityHybridTargetNote
+	if h.classic {
+		servers = realityHybridKeyShareNote
+	}
+	switch {
+	case h.chachaSeal:
+		servers += "; " + realityChaChaSealNote
+	case h.chachaFirst:
+		servers += "; " + realityChaChaFirstNote
+	}
+	return servers
+}
 
 // realityFallbackRequestWait bounds the request a client that failed the verification sends
 // to the target, as a browser would. Since sing-box 1.14.7 the request runs in the background
@@ -111,16 +146,20 @@ func checkRealityFingerprint(name string) (classic bool, err error) {
 }
 
 // verificationFailed is the error of a failed verification, cause being what the
-// handshake itself failed with, if it did. It names the fingerprint that may be the
-// cause, and what to configure in its place when it is the configured one.
+// handshake itself failed with, if it did. It names what may be the cause: the servers that
+// reject this Client Hello, and what to configure in place of a fingerprint without the key
+// share when nothing goes on to another; or a client that no server would know.
 func (e *RealityClientConfig) verificationFailed(cause error) error {
 	failure := &realityVerifyError{cause: cause}
-	if e.classicFingerprint == "" {
-		return failure
+	if e.hello.name != "" {
+		failure.note = ", possibly because of the uTLS fingerprint " + e.hello.name + ": " + e.hello.refusedBy()
+		if e.hello.classic && !e.hello.followed {
+			failure.note += realityHybridKeyShareAdvice
+		}
+		failure.note += "; or because of " + realityStrangerNote
 	}
-	failure.note = ", possibly because of the uTLS fingerprint " + e.classicFingerprint + ": " + realityHybridKeyShareNote
-	if !e.classicFallback {
-		failure.note += realityHybridKeyShareAdvice
+	if !e.hello.classic {
+		return failure
 	}
 	return &realityStrangerError{failure}
 }
@@ -173,14 +212,22 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 	if realityConfig.fingerprint == "" {
 		realityConfig.fingerprint = "chrome"
 	}
+	fallback := realityConfig.uClient.fallback
+	kernelTLS := options.KernelRx || options.KernelTx
+	realityConfig.hello = realityHello{
+		name:        realityConfig.fingerprint,
+		classic:     classicFingerprint,
+		chachaFirst: realityConfig.uClient.orderReality.of(realityConfig.uClient.id) == suitesChaChaFirst,
+	}
 	if classicFingerprint {
-		realityConfig.classicFingerprint = options.UTLS.Fingerprint
-		if logger != nil {
+		// the fallback goes on to a fingerprint with the key share; the dialer does not see the
+		// client of a configuration wrapped for kernel TLS
+		if logger != nil && (fallback == nil || !fallback.enabled || kernelTLS) {
 			logger.Warn("uTLS fingerprint ", options.UTLS.Fingerprint, " carries no X25519MLKEM768 key share: ", realityHybridKeyShareNote, realityHybridKeyShareAdvice)
 		}
 	}
 	var config Config = realityConfig
-	if options.KernelRx || options.KernelTx {
+	if kernelTLS {
 		if !C.IsLinux {
 			return nil, E.New("kTLS is only supported on Linux")
 		}
@@ -282,6 +329,26 @@ func (e *RealityClientConfig) STDConfig() (*STDConfig, error) {
 	return nil, E.New("unsupported usage for reality")
 }
 
+// realitySessionIDSeal is the AEAD that seals the session ID of a REALITY Client Hello, by which
+// the server knows its client (podkop-engine). REALITY had two of them for a while: from
+// XTLS/REALITY@e07c3b0 (Xray-core v1.8.3) up to 4df2ec9 (v25.5.16) the server opened the session
+// ID with ChaCha20-Poly1305 when the first cipher suite of the hello it knows is not one of
+// AES-GCM (aesgcmPreferred), else with AES-GCM; metacubex/utls v1.8.0 did the same (the servers of
+// sing-box v1.12.0 to v1.12.9). Older and newer servers open it with AES-GCM whatever the hello.
+// A server that opens it with the other one takes the client for a stranger, so there is no hello
+// with ChaCha20-Poly1305 first that all servers take: the search for one tries both
+// (utls_fallback.go).
+func realitySessionIDSeal(authKey []byte, chacha bool) (cipher.AEAD, error) {
+	if chacha {
+		return chacha20poly1305.New(authKey)
+	}
+	block, err := aes.NewCipher(authKey)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
 func (e *RealityClientConfig) Client(conn net.Conn) (Conn, error) {
 	return ClientHandshake(context.Background(), conn, e)
 }
@@ -315,7 +382,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	if err != nil {
 		return nil, err
 	}
-	uConn, err := newUClient(conn, uConfig, e.uClient.id, e.uClient.chachaFirstReality, e.uClient.noMLKEM)
+	uConn, err := newUClient(conn, uConfig, e.uClient.id, e.uClient.orderReality, e.uClient.noMLKEM)
 	if err != nil {
 		return nil, err
 	}
@@ -384,9 +451,11 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	if err != nil {
 		return nil, err
 	}
-	aesBlock, _ := aes.NewCipher(authKey)
-	aesGcmCipher, _ := cipher.NewGCM(aesBlock)
-	aesGcmCipher.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
+	seal, err := realitySessionIDSeal(authKey, e.uClient.chachaSeal)
+	if err != nil {
+		return nil, err
+	}
+	seal.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
 	copy(hello.Raw[39:], hello.SessionId)
 	if debug.Enabled {
 		fmt.Printf("REALITY hello.sessionId: %v\n", hello.SessionId)
@@ -395,9 +464,13 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 
 	err = uConn.HandshakeContext(ctx)
 	if err != nil {
-		if verifier.rejected && e.classicFingerprint != "" {
+		if verifier.rejected {
 			// the server passed the connection on to its target, and the certificate of
 			// the target is not valid here: the cause is the same as below
+			//
+			// No request runs over this connection, and the dialer leaves the connection of a
+			// failed verification to the request that does below: it is closed here.
+			uConn.Close()
 			return nil, e.verificationFailed(err)
 		}
 		return nil, err
@@ -460,8 +533,7 @@ func (e *RealityClientConfig) Clone() Config {
 		e.uClient.Clone().(*UTLSClientConfig),
 		e.publicKey,
 		e.shortID,
-		e.classicFingerprint,
-		e.classicFallback,
+		e.hello,
 		e.fingerprint,
 		e.outcome,
 	}

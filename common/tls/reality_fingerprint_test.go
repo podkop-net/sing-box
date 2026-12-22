@@ -140,6 +140,12 @@ func TestRealityFingerprintWithoutHybridKeyShareWarns(t *testing.T) {
 			require.Contains(t, lines[0], "uTLS fingerprint "+testCase.fingerprint+" ")
 			require.Contains(t, lines[0], "X25519MLKEM768")
 			require.Contains(t, lines[0], "Xray-core v26.9.8")
+
+			// the fallback goes on to a fingerprint with the key share: nothing to warn about
+			setFallback(t, true)
+			_, err = NewClient(context.Background(), logger, "example.org", realityOptionsForTest(testCase.fingerprint, testCase.reality))
+			require.NoError(t, err)
+			require.Empty(t, writer.take())
 		})
 	}
 }
@@ -240,8 +246,9 @@ func plainTLSServer(t *testing.T, conn net.Conn, certificate tls.Certificate) {
 }
 
 // A server that takes the Client Hello for a stranger's hands the connection to its target,
-// and the client sees a valid certificate that is not the server's. With a fingerprint that
-// lacks the hybrid key share the error says that the fingerprint may be the cause.
+// and the client sees a valid certificate that is not the server's. The error names what may be
+// the cause: the servers that refuse a fingerprint without the hybrid key share, or, of one with
+// it, those that refuse it.
 func TestRealityVerificationFailureNamesFingerprint(t *testing.T) {
 	certificate, trusted := trustedServerCertificate()
 	if !trusted {
@@ -275,20 +282,24 @@ func TestRealityVerificationFailureNamesFingerprint(t *testing.T) {
 			require.Error(t, err)
 			require.ErrorIs(t, err, ErrRealityVerification)
 			require.True(t, strings.HasPrefix(err.Error(), "reality verification failed"), err.Error())
+			require.Contains(t, err.Error(), "uTLS fingerprint "+testCase.fingerprint+":")
+			require.Contains(t, err.Error(), "a wrong public_key, short_id or server_name")
 			if !testCase.named {
-				require.Equal(t, "reality verification failed", err.Error())
+				require.Contains(t, err.Error(), "up to Xray-core v25.4.30")
+				require.NotContains(t, err.Error(), "Xray-core v26.9.8")
+				require.NotContains(t, err.Error(), ", use ")
 				return
 			}
-			require.Contains(t, err.Error(), "uTLS fingerprint "+testCase.fingerprint+":")
 			require.Contains(t, err.Error(), "X25519MLKEM768")
+			require.Contains(t, err.Error(), ", use chrome")
 			require.Contains(t, err.Error(), "Xray-core v26.9.8")
 		})
 	}
 }
 
 // The certificate of the target may also be one this host does not accept (no CA bundle, a
-// clock that is not set yet): the handshake then fails on the certificate, and the error
-// names the fingerprint as well. Other fingerprints keep the bare error.
+// clock that is not set yet): the handshake then fails on the certificate. That is a failed
+// verification as any other, whatever the fingerprint, and keeps the error of the certificate.
 func TestRealityRejectedCertificateNamesFingerprint(t *testing.T) {
 	// this test verifies against the system roots too and must not load them first
 	trustedServerCertificate()
@@ -335,16 +346,15 @@ func TestRealityRejectedCertificateNamesFingerprint(t *testing.T) {
 			_, err = ClientHandshake(ctx, client, config.Clone())
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "x509: ")
-			if !testCase.named {
-				require.NotContains(t, err.Error(), "uTLS fingerprint")
-				require.NotContains(t, err.Error(), "reality verification failed")
-				require.NotErrorIs(t, err, ErrRealityVerification)
-				return
-			}
+			var unknownAuthority x509.UnknownAuthorityError
+			require.ErrorAs(t, err, &unknownAuthority)
 			require.ErrorIs(t, err, ErrRealityVerification)
 			require.True(t, strings.HasPrefix(err.Error(), "reality verification failed"), err.Error())
 			require.Contains(t, err.Error(), "uTLS fingerprint "+testCase.fingerprint+":")
-			require.Contains(t, err.Error(), "Xray-core v26.9.8")
+			require.Equal(t, testCase.named, strings.Contains(err.Error(), "Xray-core v26.9.8"))
+			// the connection is closed: nothing more is said over it
+			_, err = client.Write([]byte{0})
+			require.ErrorIs(t, err, net.ErrClosed)
 		})
 	}
 }

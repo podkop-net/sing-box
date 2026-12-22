@@ -89,7 +89,7 @@ func TestNewUClientHandshake(t *testing.T) {
 				require.NoError(t, err)
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(10 * time.Second))
-				uConn, err := newUClient(conn, &utls.Config{ServerName: "example.org", InsecureSkipVerify: true}, id, false, test.noMLKEM)
+				uConn, err := newUClient(conn, &utls.Config{ServerName: "example.org", InsecureSkipVerify: true}, id, suitesOfFingerprint, test.noMLKEM)
 				require.NoError(t, err)
 				require.NoError(t, uConn.BuildHandshakeState())
 				if test.noMLKEM {

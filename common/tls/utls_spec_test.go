@@ -43,7 +43,7 @@ func TestNewUClientHelloUnchanged(t *testing.T) {
 			return utls.UClient(conn, config, id)
 		}
 		makeBySpec := func(conn net.Conn, config *utls.Config) *utls.UConn {
-			uConn, err := newUClient(conn, config, id, false, false)
+			uConn, err := newUClient(conn, config, id, suitesOfFingerprint, false)
 			require.NoError(t, err, name)
 			return uConn
 		}
@@ -121,7 +121,7 @@ func TestGREASEECHKeyFilled(t *testing.T) {
 		require.NoError(t, err, name)
 		var keys [][]byte
 		for range 3 {
-			uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, id, false, false)
+			uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, id, suitesOfFingerprint, false)
 			require.NoError(t, err, name)
 			grease, has := extensionOf[*utls.GREASEEncryptedClientHelloExtension](uConn)
 			require.True(t, has, "%s: no GREASE ECH extension", name)
@@ -155,7 +155,7 @@ func TestGREASEECHKeyOfFirefoxIsRandom(t *testing.T) {
 		require.NoError(t, err, name)
 		var set int
 		for range 64 {
-			uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, id, false, false)
+			uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, id, suitesOfFingerprint, false)
 			require.NoError(t, err, name)
 			grease, has := extensionOf[*utls.GREASEEncryptedClientHelloExtension](uConn)
 			require.True(t, has, "%s: no GREASE ECH extension", name)
@@ -176,7 +176,7 @@ func TestGREASEECHKeyOfFirefoxIsRandom(t *testing.T) {
 // Firefox sends one X25519 key twice: in the X25519MLKEM768 key share and in the X25519 one.
 // uTLS makes it once from the mark in the specification.
 func TestFirefoxKeyShareReuse(t *testing.T) {
-	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, helloFirefox162, false, false)
+	uConn, err := newUClient(nil, &utls.Config{ServerName: "example.com"}, helloFirefox162, suitesOfFingerprint, false)
 	require.NoError(t, err)
 	require.NoError(t, uConn.BuildHandshakeState())
 	keyShares, has := extensionOf[*utls.KeyShareExtension](uConn)
@@ -207,7 +207,7 @@ func TestNewUClientWithoutMLKEM(t *testing.T) {
 		id, err := uTLSClientHelloID(name)
 		require.NoError(t, err, name)
 		cryptotest.SetGlobalRandom(t, 20261216)
-		uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id, false, true)
+		uConn, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id, suitesOfFingerprint, true)
 		require.NoError(t, err, name)
 		require.NoError(t, uConn.BuildHandshakeState(), name)
 		keys := uConn.HandshakeState.State13.KeyShareKeys
@@ -236,7 +236,7 @@ func TestNewUClientWithoutMLKEM(t *testing.T) {
 		require.True(t, bytes.Equal(fromSpec, uConn.HandshakeState.Hello.Raw), "%s: dropMLKEM changed a hello made without the group", name)
 
 		cryptotest.SetGlobalRandom(t, 20261216)
-		old, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id, false, false)
+		old, err := newUClient(nil, &utls.Config{ServerName: "example.org"}, id, suitesOfFingerprint, false)
 		require.NoError(t, err, name)
 		require.NoError(t, old.BuildHandshakeState(), name)
 		dropMLKEM(old)
@@ -306,7 +306,7 @@ func TestNewUClientSpecReleased(t *testing.T) {
 			return utls.UClient(nil, config, id)
 		})
 		bySpec := held(name, func(config *utls.Config) *utls.UConn {
-			uConn, err := newUClient(nil, config, id, false, false)
+			uConn, err := newUClient(nil, config, id, suitesOfFingerprint, false)
 			require.NoError(t, err, name)
 			return uConn
 		})
