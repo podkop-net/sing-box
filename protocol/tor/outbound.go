@@ -4,8 +4,9 @@ import (
 	"context"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -14,32 +15,53 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/service/filemanager"
-
-	"github.com/cretz/bine/control"
-	"github.com/cretz/bine/tor"
 )
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.TorOutboundOptions](registry, C.TypeTor, NewOutbound)
 }
 
+// Outbound runs a tor and goes through it (podkop-engine: beside the engine, not within its
+// start).
+//
+// The start of the engine used to start tor and to wait for its control port, 2 s at most
+// (bine, tor/tor.go): a tor that needed longer, or was not there, failed the start of the whole
+// engine, and one that died later was never started again. Now the start of the outbound only
+// starts the loop run, which keeps a tor running: whatever happens to tor closes this outbound
+// and nothing else. While tor is not ready a connection waits for it, for as long as a connect
+// may take, and fails; it never goes another way.
 type Outbound struct {
 	outbound.Adapter
-	ctx         context.Context
-	logger      logger.ContextLogger
-	dialer      N.Dialer
-	proxy       *proxybridge.Bridge
-	startConf   *tor.StartConf
-	options     map[string]string
-	socksClient *socks.Client
+	ctx     context.Context
+	logger  logger.ContextLogger
+	dialer  N.Dialer
+	proxy   *proxybridge.Bridge
+	options runOptions
+	// cancel ends run, and done is closed when it has ended
+	cancel context.CancelFunc
+	done   chan struct{}
+	access sync.Mutex
+	state  torState
+	// changed is closed, and made anew, when state changes
+	changed chan struct{}
+}
+
+// torState is what a connection needs to know of tor.
+type torState struct {
+	// client goes to the SOCKS server of tor; nil while tor is not ready
+	client *socks.Client
+	// ended tells why the last tor ended; empty when this is the first one
+	ended string
+	// again is when tor is started again after it ended, zero while one starts
+	again time.Time
+	// closed: tor is started no more
+	closed bool
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TorOutboundOptions) (adapter.Outbound, error) {
@@ -47,200 +69,180 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	var startConf tor.StartConf
-	startConf.DataDir = os.ExpandEnv(options.DataDirectory)
-	if startConf.DataDir != "" {
-		startConf.DataDir = filemanager.BasePath(ctx, startConf.DataDir)
-	}
-	startConf.TempDataDirBase = filemanager.TempPath(ctx)
-	if startConf.DataDir != "" {
-		dataDirAbs, _ := filepath.Abs(startConf.DataDir)
-		geoIPPath := filepath.Join(dataDirAbs, "geoip")
-		geoIPInfo, err := filemanager.Stat(ctx, geoIPPath)
-		if err == nil && !geoIPInfo.IsDir() && !common.Contains(options.ExtraArgs, "--GeoIPFile") {
-			options.ExtraArgs = append(options.ExtraArgs, "--GeoIPFile", geoIPPath)
-		}
-		geoIP6Path := filepath.Join(dataDirAbs, "geoip6")
-		geoIP6Info, err := filemanager.Stat(ctx, geoIP6Path)
-		if err == nil && !geoIP6Info.IsDir() && !common.Contains(options.ExtraArgs, "--GeoIPv6File") {
-			options.ExtraArgs = append(options.ExtraArgs, "--GeoIPv6File", geoIP6Path)
-		}
-		torrcFile := filepath.Join(startConf.DataDir, "torrc")
-		torrcInfo, err := filemanager.Stat(ctx, torrcFile)
-		if err != nil && !os.IsNotExist(err) {
-			return nil, err
-		} else if err == nil && torrcInfo.IsDir() {
-			return nil, E.New("Tor configuration path is a directory: ", torrcFile)
-		}
-		startConf.TorrcFile = torrcFile
-	}
-	startConf.ExtraArgs = options.ExtraArgs
-	if options.ExecutablePath != "" {
-		startConf.ExePath = options.ExecutablePath
-		startConf.ProcessCreator = nil
-		startConf.UseEmbeddedControlConn = false
+	dataDirectory := os.ExpandEnv(options.DataDirectory)
+	if dataDirectory != "" {
+		dataDirectory = filemanager.BasePath(ctx, dataDirectory)
 	}
 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, false)
 	if err != nil {
 		return nil, err
 	}
 	return &Outbound{
-		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeTor, tag, []string{N.NetworkTCP}, options.DialerOptions),
-		ctx:       ctx,
-		logger:    logger,
-		dialer:    outboundDialer,
-		startConf: &startConf,
-		options:   options.Options,
+		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeTor, tag, []string{N.NetworkTCP}, options.DialerOptions),
+		ctx:     ctx,
+		logger:  logger,
+		dialer:  outboundDialer,
+		options: runOptions{
+			executablePath: options.ExecutablePath,
+			extraArgs:      options.ExtraArgs,
+			dataDirectory:  dataDirectory,
+			torrc:          options.Options,
+		},
+		changed: make(chan struct{}),
 	}, nil
 }
 
 func (t *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	switch stage {
-	case adapter.StartStateInitialize:
-		if t.startConf.DataDir == "" {
-			return nil
-		}
-		err := filemanager.MkdirAll(t.ctx, t.startConf.DataDir, 0o755)
-		if err != nil {
-			return err
-		}
-		torrcInfo, err := filemanager.Stat(t.ctx, t.startConf.TorrcFile)
-		if os.IsNotExist(err) {
-			err = filemanager.WriteFile(t.ctx, t.startConf.TorrcFile, []byte(""), 0o600)
-			if err != nil {
-				return err
-			}
-		} else if err != nil {
-			return err
-		} else if torrcInfo.IsDir() {
-			return E.New("Tor configuration path is a directory: ", t.startConf.TorrcFile)
-		}
-	case adapter.StartStateStart:
-		proxy, err := proxybridge.New(t.ctx, t.logger, "proxy", t.dialer)
-		if err != nil {
-			return err
-		}
-		t.proxy = proxy
-		err = proxy.Start()
-		if err != nil {
-			return err
-		}
-		scope.Add(proxy.Close)
-		return t.start(scope)
+	if stage != adapter.StartStateStart {
+		return nil
 	}
-	return nil
-}
-
-var torLogEvents = []control.EventCode{
-	control.EventCodeLogErr,
-	control.EventCodeLogInfo,
-	control.EventCodeLogNotice,
-	control.EventCodeLogWarn,
-}
-
-func (t *Outbound) start(scope *adapter.Scope) error {
-	torInstance, err := tor.Start(context.WithoutCancel(t.ctx), t.startConf)
+	proxy, err := proxybridge.New(t.ctx, t.logger, "proxy", t.dialer)
 	if err != nil {
-		return E.New(strings.ToLower(err.Error()))
+		return err
 	}
-	controlConn := torInstance.Control
-	events := make(chan control.Event, 8)
-	eventLoopDone := make(chan struct{})
-	go t.recvLoop(events)
+	err = proxy.Start()
+	if err != nil {
+		return err
+	}
+	t.proxy = proxy
+	scope.Add(proxy.Close)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.ctx))
+	t.cancel = cancel
+	t.done = make(chan struct{})
 	scope.Add(func() error {
-		<-eventLoopDone
-		close(events)
+		cancel()
+		<-t.done
 		return nil
 	})
-	scope.Add(torInstance.Close)
-	err = t.configure(controlConn, events)
-	go func() {
-		for controlConn.HandleNextEvent() == nil {
-		}
-		close(eventLoopDone)
-	}()
-	return err
-}
-
-func (t *Outbound) configure(controlConn *control.Conn, events chan<- control.Event) error {
-	err := controlConn.AddEventListener(events, torLogEvents...)
-	if err != nil {
-		return err
-	}
-	proxyPort := "127.0.0.1:" + F.ToString(t.proxy.Port())
-	proxyUsername := t.proxy.Username()
-	proxyPassword := t.proxy.Password()
-	t.logger.Trace("created upstream proxy at ", proxyPort)
-	t.logger.Trace("upstream proxy username ", proxyUsername)
-	t.logger.Trace("upstream proxy password ", proxyPassword)
-	confOptions := []*control.KeyVal{
-		control.NewKeyVal("Socks5Proxy", proxyPort),
-		control.NewKeyVal("Socks5ProxyUsername", proxyUsername),
-		control.NewKeyVal("Socks5ProxyPassword", proxyPassword),
-	}
-	err = controlConn.ResetConf(confOptions...)
-	if err != nil {
-		return err
-	}
-	if len(t.options) > 0 {
-		for key, value := range t.options {
-			switch key {
-			case "Socks5Proxy",
-				"Socks5ProxyUsername",
-				"Socks5ProxyPassword":
-				continue
-			}
-			err = controlConn.SetConf(control.NewKeyVal(key, value))
-			if err != nil {
-				return E.Cause(err, "set ", key, "=", value)
-			}
-		}
-	}
-	err = controlConn.SetConf(control.NewKeyVal("DisableNetwork", "0"))
-	if err != nil {
-		return err
-	}
-	info, err := controlConn.GetInfo("net/listeners/socks")
-	if err != nil {
-		return err
-	}
-	if len(info) != 1 || info[0].Key != "net/listeners/socks" {
-		return E.New("get socks proxy address")
-	}
-	t.logger.Trace("obtained tor socks5 address ", info[0].Val)
-	// TODO: set password for tor socks5 server if supported
-	t.socksClient = socks.NewClient(N.SystemDialer, M.ParseSocksaddr(info[0].Val), socks.Version5, "", "")
+	go t.run(ctx)
 	return nil
 }
 
-func (t *Outbound) recvLoop(events <-chan control.Event) {
-	for rawEvent := range events {
-		switch event := rawEvent.(type) {
-		case *control.LogEvent:
-			event.Raw = strings.ToLower(event.Raw)
-			switch event.Severity {
-			case control.EventCodeLogInfo:
-				t.logger.Trace(event.Raw)
-			case control.EventCodeLogNotice:
-				if strings.Contains(event.Raw, "disablenetwork") || strings.Contains(event.Raw, "socks listener") {
-					t.logger.Trace(event.Raw)
-					continue
-				}
-				t.logger.Info(event.Raw)
-			case control.EventCodeLogWarn:
-				t.logger.Warn(event.Raw)
-			case control.EventCodeLogErr:
-				t.logger.Error(event.Raw)
-			}
+// Retire ends tor once another outbound has taken the place of this one in a running box: tor
+// holds its data directory, which the other one needs, and a box may keep an outbound that was
+// replaced for a day.
+func (t *Outbound) Retire() {
+	if t.cancel != nil {
+		t.cancel()
+	}
+}
+
+// restartPauseFirst is the pause after which a tor that ended is started again, the one of
+// procd (respawn_timeout, 5 s): it doubles with each tor that ends, up to restartPauseMost. A
+// URL test group tests a member that is down once an interval, a minute as podkop sets it: a
+// tor started more seldom than that would be missed by it. A tor that was ready for as long as
+// the longest pause starts the pauses over; one that is ready and ends at once does not.
+var (
+	restartPauseFirst = 5 * time.Second
+	restartPauseMost  = time.Minute
+)
+
+// run keeps a tor running until ctx is done.
+func (t *Outbound) run(ctx context.Context) {
+	defer close(t.done)
+	directory := &dataDirectory{ctx: t.ctx, path: t.options.dataDirectory}
+	defer directory.close()
+	defer t.setState(torState{closed: true})
+	var (
+		pause  time.Duration
+		reason string
+	)
+	for ctx.Err() == nil {
+		// a tor that ends the same way at every start is told until the pauses grow no more
+		told := pause >= restartPauseMost
+		ready, err := t.runOnce(ctx, directory, told)
+		if ctx.Err() != nil {
+			return
 		}
+		if ready >= restartPauseMost {
+			pause = 0
+		}
+		told = told && pause != 0 && err.Error() == reason
+		pause = min(max(2*pause, restartPauseFirst), restartPauseMost)
+		reason = err.Error()
+		t.setState(torState{ended: reason, again: time.Now().Add(pause)})
+		switch {
+		case told:
+			t.logger.Debug("tor does not run: ", reason, "; started again in ", pause)
+		case pause >= restartPauseMost:
+			t.logger.Error("tor does not run: ", reason, "; started again every ", pause, " from now on, told again when the reason changes")
+		default:
+			t.logger.Error("tor does not run: ", reason, "; started again in ", pause)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(pause):
+			t.setState(torState{ended: reason})
+		}
+	}
+}
+
+func (t *Outbound) setState(state torState) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.state = state
+	close(t.changed)
+	t.changed = make(chan struct{})
+}
+
+// torClient waits until tor is ready, for the time a connect may take.
+func (t *Outbound) torClient(ctx context.Context) (*socks.Client, error) {
+	deadline := time.Now().Add(C.TCPConnectTimeout)
+	timer := time.NewTimer(C.TCPConnectTimeout)
+	defer timer.Stop()
+	for {
+		t.access.Lock()
+		state, changed := t.state, t.changed
+		t.access.Unlock()
+		if state.client != nil {
+			return state.client, nil
+		}
+		if state.closed {
+			return nil, E.New("the outbound was closed")
+		}
+		// no tor is ready sooner after its start than its control port is looked for
+		if !state.again.IsZero() && state.again.Add(controlPortPoll).After(deadline) {
+			return nil, state.notReady()
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return nil, state.notReady()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// notReady is the error of a connection while tor is not ready. It holds the reason as text:
+// the caller takes an error that is one of a closed connection for the end of its own, and not
+// for a failure of this outbound.
+func (s torState) notReady() error {
+	switch {
+	case !s.again.IsZero():
+		return E.New("tor is not running: ", s.ended)
+	case s.ended != "":
+		return E.New("tor is starting again: ", s.ended)
+	default:
+		return E.New("tor is starting")
 	}
 }
 
 func (t *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	t.logger.InfoContext(ctx, "outbound connection to ", destination)
-	return t.socksClient.DialContext(ctx, network, destination)
+	client, err := t.torClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.DialContext(ctx, network, destination)
 }
 
 func (t *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
+}
+
+// abbreviates tells whether tor may read key as the option: it takes the names of its options
+// in any case, and shortened.
+func abbreviates(key string, option string) bool {
+	return strings.HasPrefix(strings.ToLower(option), strings.ToLower(key))
 }
