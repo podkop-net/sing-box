@@ -43,6 +43,9 @@ type Outbound struct {
 	dialer  N.Dialer
 	proxy   *proxybridge.Bridge
 	options runOptions
+	// refused is why this outbound stays closed: the configuration does not permit its options
+	// (restrict.go). Nothing is started then. nil for one that is permitted.
+	refused error
 	// cancel ends run, and done is closed when it has ended
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -88,12 +91,17 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			dataDirectory:  dataDirectory,
 			torrc:          options.Options,
 		},
+		refused: refusal(ctx, options),
 		changed: make(chan struct{}),
 	}, nil
 }
 
 func (t *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
+		return nil
+	}
+	if t.refused != nil {
+		t.logger.Warn(t.refused)
 		return nil
 	}
 	proxy, err := proxybridge.New(t.ctx, t.logger, "proxy", t.dialer)
@@ -116,6 +124,12 @@ func (t *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	})
 	go t.run(ctx)
 	return nil
+}
+
+// Refused is why this outbound stays closed, nil when it does not: for a check of the configuration,
+// which starts no outbound.
+func (t *Outbound) Refused() error {
+	return t.refused
 }
 
 // Retire ends tor once another outbound has taken the place of this one in a running box: tor
@@ -230,6 +244,9 @@ func (s torState) notReady() error {
 
 func (t *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	t.logger.InfoContext(ctx, "outbound connection to ", destination)
+	if t.refused != nil {
+		return nil, t.refused
+	}
 	client, err := t.torClient(ctx)
 	if err != nil {
 		return nil, err

@@ -36,9 +36,13 @@ Tor 可执行文件路径
 
 如果设置，将覆盖嵌入式 Tor。
 
+名称不是 `tor` 的程序需要 [tor_unrestricted](/zh/configuration/experimental/#tor_unrestricted)：未设置时此出站保持关闭。
+
 #### extra_args
 
 启动 Tor 时传递的附加参数列表。
+
+需要 [tor_unrestricted](/zh/configuration/experimental/#tor_unrestricted)：未设置时此出站保持关闭。
 
 #### data_directory
 
@@ -57,6 +61,8 @@ torrc 参数表。
 参阅 [tor(1)](https://linux.die.net/man/1/tor)。
 
 Tor 不接受的选项会使此出站无法工作，日志会给出原因。
+
+会启动程序（`exec`）的 `ClientTransportPlugin` 或 `ServerTransportPlugin`，允许他人控制 Tor 的选项（`ControlPort`、`ControlSocket`、`HashedControlPassword`、`CookieAuthentication`），以及写入文件的 `Log`，需要 [tor_unrestricted](/zh/configuration/experimental/#tor_unrestricted)：未设置时此出站保持关闭。
 
 `Socks5Proxy`、`Socks5ProxyUsername`、`Socks5ProxyPassword` 和 `DisableNetwork` 由 sing-box 设置，在此处会被忽略。
 

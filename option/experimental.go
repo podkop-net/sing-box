@@ -8,8 +8,15 @@ type ExperimentalOptions struct {
 	V2RayAPI  *V2RayAPIOptions  `json:"v2ray_api,omitempty"`
 	Debug     *DebugOptions     `json:"debug,omitempty"`
 	// podkop-engine
-	UTLSFallback *UTLSFallbackOptions `json:"utls_fallback,omitempty"`
+	UTLSFallback    *UTLSFallbackOptions `json:"utls_fallback,omitempty"`
+	TorUnrestricted TorUnrestricted      `json:"tor_unrestricted,omitempty"`
 }
+
+// TorUnrestricted lets a tor outbound start a program of any name and give it arguments
+// (podkop-engine). It is no option of the outbound, which may come from elsewhere than the rest
+// of the configuration (see protocol/tor/restrict.go). SING_BOX_TOR_UNRESTRICTED=1 in the
+// environment does the same.
+type TorUnrestricted bool
 
 // UTLSFallbackOptions turn the uTLS fingerprint fallback of TLS clients on or off for the
 // whole configuration (podkop-engine): a client with a uTLS fingerprint tries the

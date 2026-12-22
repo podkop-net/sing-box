@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,6 +24,8 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
@@ -164,6 +168,8 @@ type torStand struct {
 	directory string
 	program   string
 	temporary string
+	// experimental is what the configuration has beside the cache file
+	experimental string
 	// target answers "direct" to the outbound direct
 	target string
 	logged *logged
@@ -263,12 +269,12 @@ func torOutbound(program string, more string) string {
 	return `{"type": "tor", "tag": "tor", "executable_path": "` + program + `"` + more + `}`
 }
 
-func torBox(directory string, outbounds string, writer log.PlatformWriter) (*box.Box, context.Context, error) {
+func torBox(directory string, experimental string, outbounds string, writer log.PlatformWriter) (*box.Box, context.Context, error) {
 	registry := include.OutboundRegistry()
 	tor.RegisterOutbound(registry)
 	ctx := service.ContextWith(context.Background(), deprecated.NewStderrManager(log.StdLogger()))
 	ctx = box.Context(ctx, include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
-	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(`{"log": {"level": "debug"}, "experimental": {"cache_file": {"enabled": true, "path": "`+directory+`/cache.db"}}, "outbounds": [{"type": "direct", "tag": "direct"}, `+outbounds+`]}`))
+	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(`{"log": {"level": "debug"}, "experimental": {"cache_file": {"enabled": true, "path": "`+directory+`/cache.db"}`+experimental+`}, "outbounds": [{"type": "direct", "tag": "direct"}, `+outbounds+`]}`))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -278,7 +284,7 @@ func torBox(directory string, outbounds string, writer log.PlatformWriter) (*box
 
 // start starts the box and returns how long that took.
 func (s *torStand) start(more string) time.Duration {
-	instance, ctx, err := torBox(s.t.TempDir(), torOutbound(s.program, more), s.logged)
+	instance, ctx, err := torBox(s.t.TempDir(), s.experimental, torOutbound(s.program, more), s.logged)
 	require.NoError(s.t, err)
 	s.t.Cleanup(func() { instance.Close() })
 	started := time.Now()
@@ -579,9 +585,178 @@ func TestReplacedOutboundEndsTor(t *testing.T) {
 	require.ErrorContains(t, err, "the outbound was closed")
 }
 
+// An outbound starts no other program than tor and gives it no arguments, unless the
+// configuration permits it outside the outbound. The configuration is valid either way: the outbound
+// is made and says why it stays closed, and Restricted says the same before one is made.
+func TestTorRestricted(t *testing.T) {
+	const permitted = "experimental.tor_unrestricted permits it"
+	for _, test := range []struct{ options, refused string }{
+		{`"executable_path": "/usr/sbin/tor"`, ""},
+		{`"executable_path": "tor"`, ""},
+		{`"extra_args": []`, ""},
+		{`"torrc": {"ClientOnly": "1", "__MaxCircuitDirtiness": "60", "Bridge": "obfs4 192.0.2.1:443 cert=a+/b iat-mode=0", "SafeLogging": ""}`, ""},
+		{`"torrc": {"ClientTransportPlugin": "obfs4,meek_lite  socks5 127.0.0.1:9999"}`, ""},
+		{`"torrc": {"ServerTransportPlugin": "obfs4 socks4 127.0.0.1:9999"}`, ""},
+		{`"executable_path": "/bin/sh"`, "executable_path: a program that is not named tor: /bin/sh; " + permitted},
+		{`"executable_path": "/tmp/tor/x"`, "executable_path: "},
+		{`"executable_path": "/tmp/tor/"`, ""}, // no program: it does not start
+		{`"executable_path": "/usr/bin/tor-0.4"`, "executable_path: "},
+		{`"executable_path": "/tmp/Tor"`, "executable_path: "},
+		{`"extra_args": ["--ClientTransportPlugin", "x exec /bin/sh"]`, "extra_args: arguments for tor; " + permitted},
+		{`"torrc": {"ClientTransportPlugin": "obfs4 exec /bin/sh -c true"}`, "torrc: ClientTransportPlugin starts a program; " + permitted},
+		{`"torrc": {"clienttransportpl": "obfs4 exec /bin/sh"}`, "torrc: clienttransportpl starts a program"},
+		{`"torrc": {"ServerTransportPlugin": "obfs4 exec /bin/sh"}`, "torrc: ServerTransportPlugin starts a program"},
+		{`"torrc": {"ClientTransportPlugin": "x\u00a0socks5 exec /bin/sh"}`, "torrc: ClientTransportPlugin starts a program"},
+		{`"torrc": {"ClientTransportPlugin": "x\texec\t/bin/sh"}`, "torrc: ClientTransportPlugin: a control character"},
+		{`"torrc": {"ClientOnly=1 ClientTransportPlugin": "x exec /bin/sh"}`, "torrc: not the name of an option: "},
+		{`"torrc": {"ClientOnly\r\nSETCONF ClientTransportPlugin": "x exec /bin/sh"}`, "torrc: not the name of an option: "},
+		{`"torrc": {"": "x"}`, "torrc: not the name of an option: "},
+		{`"torrc": {"HashedControlPassword": "16:00"}`, "torrc: HashedControlPassword lets others control tor; " + permitted},
+		{`"torrc": {"controlp": "192.168.1.1:9051"}`, "torrc: controlp lets others control tor"},
+		{`"torrc": {"__ControlPort": "9051"}`, "torrc: __ControlPort lets others control tor"},
+		{`"torrc": {"CookieAuthentication": "0"}`, "torrc: CookieAuthentication lets others control tor"},
+		{`"torrc": {"Log": "notice syslog", "LogMessageDomains": "1"}`, ""},
+		{`"torrc": {"Log": "notice file /etc/hotplug.d/iface/99-x"}`, "torrc: Log writes to a file; " + permitted},
+		{`"torrc": {"l": "[general, net]info  FILE /tmp/x"}`, "torrc: l writes to a file"},
+		{`"torrc": {"ClientOnly": "1\r\nQUIT"}`, "torrc: ClientOnly: a control character"},
+	} {
+		outbound := `{"type": "tor", "tag": "tor", ` + test.options + `}`
+		refused := func(experimental string) error {
+			instance, _, err := torBox(t.TempDir(), experimental, outbound, new(logged))
+			require.NoError(t, err, outbound)
+			defer instance.Close()
+			made, loaded := instance.Outbound().Outbound("tor")
+			require.True(t, loaded)
+			return made.(*tor.Outbound).Refused()
+		}
+		var options option.TorOutboundOptions
+		require.NoError(t, json.Unmarshal([]byte(`{`+test.options+`}`), &options), outbound)
+		restricted := tor.Restricted(options)
+		if test.refused == "" {
+			require.NoError(t, refused(""), outbound)
+			require.NoError(t, restricted, outbound)
+		} else {
+			require.ErrorContains(t, refused(""), test.refused, outbound)
+			why, _, _ := strings.Cut(test.refused, "; "+permitted)
+			require.ErrorContains(t, restricted, why, outbound)
+			require.NotContains(t, restricted.Error(), permitted, outbound)
+		}
+		require.NoError(t, refused(`, "tor_unrestricted": true`), outbound)
+	}
+	// of several it tells the same one each time: who asks before and the log of the start agree
+	for range 50 {
+		require.EqualError(t, tor.Restricted(option.TorOutboundOptions{Options: map[string]string{"Log": "notice file /tmp/x", "ClientOnly": "1", "CookieAuthentication": "0"}}),
+			"torrc: CookieAuthentication lets others control tor")
+	}
+}
+
+// An outbound the configuration does not permit stays closed, and nothing else does: the others run,
+// it starts no tor, tells its reason once at the start and to each connection, and a URL test group
+// takes it for a member that fails.
+func TestTorRefusedStaysClosed(t *testing.T) {
+	stand := newTorStand(t, "ok")
+	data := filepath.Join(stand.directory, "data")
+	test := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	t.Cleanup(test.Close)
+	closed := `{"type": "tor", "tag": "closed", "executable_path": "` + stand.program + `", "data_directory": "` + data + `", "extra_args": ["--quiet"]}`
+	group := func(tag string, members string) string {
+		return `, {"type": "urltest", "tag": "` + tag + `", "outbounds": [` + members + `], "url": "` + test.URL + `", "download_url": "", "interval": "1s"}`
+	}
+	instance, ctx, err := torBox(t.TempDir(), "", closed+", "+torOutbound(stand.program, "")+group("group", `"closed", "direct"`)+group("only", `"closed"`), stand.logged)
+	require.NoError(t, err)
+	t.Cleanup(func() { instance.Close() })
+	require.NoError(t, instance.Start())
+	stand.box, stand.ctx = instance, ctx
+
+	const reason = "this outbound stays closed: extra_args: arguments for tor; experimental.tor_unrestricted permits it, or SING_BOX_TOR_UNRESTRICTED=1 in the environment"
+	stand.directWorks()
+	stand.torWorks()
+	asked := time.Now()
+	_, err = stand.ask("closed")
+	require.EqualError(t, err, reason)
+	require.Less(t, time.Since(asked), time.Second, "nothing is waited for")
+	// the groups test their members once a second
+	history := service.PtrFromContext[urltest.HistoryStorage](ctx)
+	require.NotNil(t, history)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		_, err := stand.ask("group")
+		require.NoError(c, err)
+		require.NotNil(c, history.LoadURLTestHistory("direct"))
+	}, 10*time.Second, 20*time.Millisecond)
+	for range 30 {
+		answer, err := stand.ask("group")
+		require.NoError(t, err)
+		require.Equal(t, "direct\n", answer)
+		_, err = stand.ask("only")
+		require.ErrorContains(t, err, reason, "it goes no other way")
+		require.Nil(t, history.LoadURLTestHistory("closed"), "never one that works")
+		time.Sleep(100 * time.Millisecond)
+	}
+	chosen, _ := instance.Outbound().Outbound("group")
+	require.Equal(t, "direct", chosen.(adapter.OutboundGroup).Selected(N.NetworkTCP).Tag())
+
+	starts := stand.starts()
+	require.Len(t, starts, 1, "the one that is permitted")
+	require.NotContains(t, starts[0].arguments, "--quiet")
+	require.NoDirExists(t, data)
+	warnings := slices.DeleteFunc(stand.logged.with(reason), func(line string) bool { return !strings.HasPrefix(line, "warn ") })
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "outbound/tor[closed]: ")
+	require.NoError(t, instance.Close())
+}
+
+// The environment of the process permits it as the configuration does; no other value than 1.
+func TestTorUnrestrictedEnvironment(t *testing.T) {
+	for _, value := range []string{"0", "", "true", "1"} {
+		t.Setenv("SING_BOX_TOR_UNRESTRICTED", value)
+		stand := newTorStand(t, "ok")
+		stand.start(`, "extra_args": ["--quiet"]`)
+		if value != "1" {
+			_, err := stand.ask("tor")
+			require.ErrorContains(t, err, "extra_args: arguments for tor")
+			require.Empty(t, stand.starts())
+			continue
+		}
+		stand.torWorks()
+		require.Contains(t, stand.starts()[0].arguments, "--quiet")
+		require.Empty(t, stand.logged.with("stays closed"))
+	}
+}
+
+// What the configuration permits holds for the outbounds a running box is given: one it does not
+// permit takes the place of the one before and stays closed, as it would after a start.
+func TestTorRestrictedHotSwap(t *testing.T) {
+	stand := newTorStand(t, "ok")
+	stand.start("")
+	stand.torWorks()
+	swap := func() error {
+		options, err := json.UnmarshalExtendedContext[option.Options](stand.ctx, []byte(`{"outbounds": [`+torOutbound(stand.program, `, "extra_args": ["--ClientOnly", "1"]`)+`]}`))
+		require.NoError(t, err)
+		_, err = stand.box.UpdateOutbounds(options.Outbounds, nil, 0)
+		return err
+	}
+	require.NoError(t, swap())
+	_, err := stand.ask("tor")
+	require.ErrorContains(t, err, "extra_args: arguments for tor")
+	require.Len(t, stand.logged.with("outbound/tor[tor]: this outbound stays closed: "), 1)
+	require.Eventually(t, func() bool { return !runs(stand.starts()[0].pid) }, 3*time.Second, 10*time.Millisecond, "the one before ends")
+	stand.directWorks()
+	require.Len(t, stand.starts(), 1)
+	require.NoError(t, stand.box.Close())
+
+	stand.experimental = `, "tor_unrestricted": true`
+	stand.start("")
+	stand.torWorks()
+	require.NoError(t, swap())
+	stand.torWorks()
+	starts := stand.starts()
+	require.Len(t, starts, 3)
+	require.Contains(t, starts[2].arguments, "--ClientOnly 1")
+}
+
 // engine is an engine with a tor, for the test that kills it.
 func engine(outbounds string) {
-	instance, _, err := torBox(os.Getenv("FAKE_ENGINE_CACHE"), outbounds, new(logged))
+	instance, _, err := torBox(os.Getenv("FAKE_ENGINE_CACHE"), "", outbounds, new(logged))
 	if err == nil {
 		err = instance.Start()
 	}

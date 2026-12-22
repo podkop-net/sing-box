@@ -36,9 +36,13 @@ The path to the Tor executable.
 
 Embedded Tor will be ignored if set.
 
+A program that is not named `tor` needs [tor_unrestricted](/configuration/experimental/#tor_unrestricted): without it this outbound stays closed.
+
 #### extra_args
 
 List of extra arguments passed to the Tor instance when started.
+
+Need [tor_unrestricted](/configuration/experimental/#tor_unrestricted): without it this outbound stays closed.
 
 #### data_directory
 
@@ -57,6 +61,8 @@ Map of torrc options.
 See [tor(1)](https://linux.die.net/man/1/tor) for details.
 
 An option that Tor does not accept keeps this outbound from working; the log tells it.
+
+A `ClientTransportPlugin` or `ServerTransportPlugin` that starts a program (`exec`), the options that let others control Tor (`ControlPort`, `ControlSocket`, `HashedControlPassword`, `CookieAuthentication`), and a `Log` to a file, need [tor_unrestricted](/configuration/experimental/#tor_unrestricted): without it this outbound stays closed.
 
 `Socks5Proxy`, `Socks5ProxyUsername`, `Socks5ProxyPassword` and `DisableNetwork` are set by sing-box and are ignored here.
 

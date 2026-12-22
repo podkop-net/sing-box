@@ -148,6 +148,8 @@ func New(options Options) (*Box, error) {
 	// configuration has none: where the instances of a process share the registry, a
 	// configuration loaded again without the option would keep that of the one before.
 	service.MustRegister[*option.UTLSFallbackOptions](ctx, experimentalOptions.UTLSFallback)
+	// Read by the tor outbounds, those of a hot swap too; registered always for the same reason.
+	service.MustRegister[option.TorUnrestricted](ctx, experimentalOptions.TorUnrestricted)
 	debugOptions := common.PtrValueOrDefault(experimentalOptions.Debug)
 	err := checkDebugOptions(debugOptions)
 	if err != nil {
