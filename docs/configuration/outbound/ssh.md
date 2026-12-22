@@ -79,7 +79,7 @@ Client version. Random version will be used if empty.
 
 !!! question "Since sing-box 1.14.0"
 
-Allowed ciphers. Default values are used if empty.
+Allowed ciphers. Default values are used if empty, with ChaCha20-Poly1305 first on a CPU without AES instructions.
 
 #### mac
 

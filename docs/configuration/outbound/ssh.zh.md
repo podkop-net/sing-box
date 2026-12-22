@@ -79,7 +79,7 @@ SSH 用户, 默认使用 root。
 
 !!! question "自 sing-box 1.14.0 起"
 
-允许的加密算法。留空使用默认值。
+允许的加密算法。留空使用默认值，在没有 AES 指令的 CPU 上优先使用 ChaCha20-Poly1305。
 
 #### mac
 

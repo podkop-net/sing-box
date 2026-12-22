@@ -284,6 +284,8 @@ func (s *Outbound) connect(ctx context.Context) (session *session, err error) {
 	}
 	if len(s.cipher) > 0 {
 		config.Ciphers = s.cipher
+	} else {
+		config.Ciphers = defaultCiphers()
 	}
 	if len(s.mac) > 0 {
 		config.MACs = s.mac
