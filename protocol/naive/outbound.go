@@ -193,6 +193,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	default:
 		return nil, E.New("unknown quic congestion control: ", options.QUICCongestionControl)
 	}
+	// a number that comes from a share link or a subscription: each connection is a network stack of its
+	// own, about 1 MB and two threads at rest, 300 of them 257 MB (podkop-engine)
+	concurrency := options.InsecureConcurrency
+	if concurrency > option.NaiveMaxInsecureConcurrency {
+		logger.Warn("insecure_concurrency ", concurrency, " is too high, ", option.NaiveMaxInsecureConcurrency, " is used")
+		concurrency = option.NaiveMaxInsecureConcurrency
+	}
 	// over HTTP/2 the window is the connection's and a stream has half of it, over QUIC each has an option
 	streamReceiveWindow, connectionReceiveWindow := options.ReceiveWindow.Value()/2, options.ReceiveWindow.Value()
 	if options.QUIC {
@@ -205,7 +212,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ServerName:              serverName,
 		Username:                options.Username,
 		Password:                options.Password,
-		InsecureConcurrency:     options.InsecureConcurrency,
+		InsecureConcurrency:     concurrency,
 		ExtraHeaders:            extraHeaders,
 		StreamReceiveWindow:     streamReceiveWindow,
 		ConnectionReceiveWindow: connectionReceiveWindow,

@@ -76,6 +76,8 @@ icon: material/new-box
 
 并发隧道连接数。多连接使隧道更容易被流量分析检测，违背 NaiveProxy 抵抗流量分析的设计目的。
 
+podkop-engine：最多 `4`，更大的值会被降为 `4` 并输出警告。每个连接都是一个独立的网络栈。
+
 #### extra_headers
 
 HTTP 请求中发送的额外头部。

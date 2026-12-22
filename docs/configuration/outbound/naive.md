@@ -76,6 +76,8 @@ Authentication password.
 
 Number of concurrent tunnel connections. Multiple connections make the tunneling easier to detect through traffic analysis, which defeats the purpose of NaiveProxy's design to resist traffic analysis.
 
+podkop-engine: `4` at most, more is lowered to it with a warning. Each connection is a network stack of its own.
+
 #### extra_headers
 
 Extra headers to send in HTTP requests.

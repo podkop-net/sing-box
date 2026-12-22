@@ -166,6 +166,11 @@ func TestSchemes(t *testing.T) {
 			`{"type":"naive","tag":"n","server":"example.org","server_port":443,"username":"user","password":"pass","insecure_concurrency":2,
 			"extra_headers":{"X-A":"one","X-B":"two"},"tls":{"enabled":true,"server_name":"s.example.org"}}`, nil,
 		},
+		"naive with more connections than its authors ever advise": {
+			"naive+https://user:pass@example.org?insecure-concurrency=300",
+			`{"type":"naive","server":"example.org","server_port":443,"username":"user","password":"pass","insecure_concurrency":4,"tls":{"enabled":true}}`,
+			[]string{"insecure-concurrency=300 is too high, 4 is used"},
+		},
 		"naive over QUIC": {
 			"naive+quic://user:pass@example.org:8443",
 			`{"type":"naive","server":"example.org","server_port":8443,"username":"user","password":"pass","quic":true,"tls":{"enabled":true}}`, nil,

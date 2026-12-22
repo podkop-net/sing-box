@@ -46,6 +46,10 @@ func (d *decoder) naive() (any, error) {
 	options.Username, options.Password, _ = strings.Cut(user, ":")
 	if concurrency := d.query["insecure-concurrency"]; concurrency != "" {
 		options.InsecureConcurrency, _ = strconv.Atoi(concurrency)
+		if options.InsecureConcurrency > option.NaiveMaxInsecureConcurrency {
+			d.warn("insecure-concurrency=", options.InsecureConcurrency, " is too high, ", option.NaiveMaxInsecureConcurrency, " is used")
+			options.InsecureConcurrency = option.NaiveMaxInsecureConcurrency
+		}
 	}
 	if headers := d.query["extra-headers"]; headers != "" {
 		// "Name: value" lines

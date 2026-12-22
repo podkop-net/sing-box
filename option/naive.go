@@ -14,6 +14,10 @@ type NaiveInboundOptions struct {
 	InboundTLSOptionsContainer
 }
 
+// NaiveMaxInsecureConcurrency is the most connections a naive outbound opens to its server: the
+// authors of NaiveProxy "strongly recommend against using more than 4 connections" (podkop-engine)
+const NaiveMaxInsecureConcurrency = 4
+
 type NaiveOutboundOptions struct {
 	DialerOptions
 	ServerOptions
