@@ -90,6 +90,12 @@ When `quic` is enabled, it sets the initial QUIC stream receive window, and `6 M
 
 Otherwise, it sets the HTTP/2 session receive window, the stream receive window is set to half of it, and `4 MB` is used by default on iOS, `128 MB` on other platforms.
 
+podkop-engine: without this option the HTTP/2 windows follow the memory of the system. The session window is half of the memory available when the outbound is created, at least `8 MB` and at most `64 MB`. Where an eighth of the available memory is more than that, which begins at `512 MB`, it is the eighth, at most `128 MB`. `insecure_concurrency` divides the memory, but the limits are for each connection. The stream window is a sixteenth of the session window, between `1 MB` and `8 MB`. Up to seven downloads that nobody reads (three with a session window of `8 MB`) leave the others alone. From the next one on, the one that has not been read for longest is closed, if it has not been read for 30 seconds. 10 seconds are enough when nothing has arrived for as long while a new connection waits.
+
+A window set here keeps the meaning above, but is at most half of the memory available. A stream then takes half of the session, so two downloads that nobody reads block the others. One of them is closed only when nothing has arrived for 10 seconds while a new connection waits. The same holds for the default windows of `quic`.
+
+Every NaiveProxy outbound has windows of its own, chosen as if it were the only one, and nothing bounds the sum of them.
+
 #### udp_over_tcp
 
 UDP over TCP protocol settings.

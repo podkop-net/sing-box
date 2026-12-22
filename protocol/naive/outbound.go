@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/byteformats"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -46,6 +47,8 @@ type Outbound struct {
 	logger       logger.ContextLogger
 	client       *cronet.NaiveClient
 	uotClient    *uot.Client
+	windows      receiveWindows
+	unread       *unreadStreams
 	streamAccess sync.Mutex
 	streams      int
 	closeIdle    bool
@@ -200,11 +203,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger.Warn("insecure_concurrency ", concurrency, " is too high, ", option.NaiveMaxInsecureConcurrency, " is used")
 		concurrency = option.NaiveMaxInsecureConcurrency
 	}
-	// over HTTP/2 the window is the connection's and a stream has half of it, over QUIC each has an option
-	streamReceiveWindow, connectionReceiveWindow := options.ReceiveWindow.Value()/2, options.ReceiveWindow.Value()
-	if options.QUIC {
-		streamReceiveWindow, connectionReceiveWindow = options.ReceiveWindow.Value(), options.QUICSessionReceiveWindow.Value()
-	}
+	windows := newReceiveWindows(options, max(concurrency, 1), logger)
 	client, err := cronet.NewNaiveClient(cronet.NaiveClientOptions{
 		Context:                 ctx,
 		Logger:                  logger,
@@ -213,9 +212,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Username:                options.Username,
 		Password:                options.Password,
 		InsecureConcurrency:     concurrency,
+		StreamReceiveWindow:     windows.stream,
+		ConnectionReceiveWindow: windows.session,
 		ExtraHeaders:            extraHeaders,
-		StreamReceiveWindow:     streamReceiveWindow,
-		ConnectionReceiveWindow: connectionReceiveWindow,
 		TrustedRootCertificates: trustedRootCertificates,
 		Dialer:                  outboundDialer,
 		DNSResolver:             dnsResolver,
@@ -240,6 +239,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ctx:     ctx,
 		logger:  logger,
 		client:  client,
+		windows: windows,
+		unread:  newUnreadStreams(logger, windows),
 	}
 	if uotOptions.Enabled {
 		outbound.uotClient = &uot.Client{
@@ -260,6 +261,10 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	scope.Add(h.client.Close)
 	h.logger.Info("NaiveProxy started, version: ", h.client.Engine().Version())
+	if h.windows.session > 0 {
+		h.logger.Info("receive windows: ", byteformats.FormatMemoryBytes(h.windows.session), " for a connection to the server, ",
+			byteformats.FormatMemoryBytes(h.windows.stream), " for a stream; ", byteformats.FormatMemoryBytes(h.windows.available), " of memory were available")
+	}
 	return nil
 }
 
@@ -321,7 +326,9 @@ func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr) (net
 		h.releaseStream(keepSession)
 		return nil, err
 	}
-	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
+	stream := &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}
+	h.unread.add(&stream.unread, destination, stream.Close)
+	return stream, nil
 }
 
 func (h *Outbound) releaseStream(keepSession bool) {
@@ -349,11 +356,17 @@ func (d *naiveDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 
 type streamConn struct {
 	cronet.NaiveConn
+	unread    unreadStream
 	closeOnce sync.Once
 	onClose   func()
 }
 
+func (c *streamConn) Read(p []byte) (n int, err error) {
+	return c.unread.read(c.NaiveConn, p)
+}
+
 func (c *streamConn) Close() error {
+	c.unread.remove()
 	err := c.NaiveConn.Close()
 	c.closeOnce.Do(c.onClose)
 	return err
@@ -363,8 +376,9 @@ func (c *streamConn) Upstream() any {
 	return c.NaiveConn
 }
 
+// ReaderReplaceable: the reads go through the watch of the unread streams.
 func (c *streamConn) ReaderReplaceable() bool {
-	return true
+	return false
 }
 
 func (c *streamConn) WriterReplaceable() bool {
