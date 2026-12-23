@@ -183,12 +183,9 @@ func (c *Conn) writeClientHello(b []byte, prefixLen int, serverName *MyServerNam
 			return err
 		}
 	}
-	if c.tcpConn != nil {
-		err := c.tcpConn.SetNoDelay(false)
-		if err != nil {
-			return err
-		}
-	}
+	// The socket keeps TCP_NODELAY, which Go sets on every connection it makes (podkop-engine). Turned
+	// off here it stayed off for as long as the connection lived, record fragment alone too: each small
+	// write then waited for the acknowledgment of the one before it.
 	return nil
 }
 
