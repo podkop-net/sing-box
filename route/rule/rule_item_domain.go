@@ -62,7 +62,11 @@ func (r *DomainItem) Match(metadata *adapter.InboundContext) bool {
 	if domainHost == "" {
 		return false
 	}
-	return r.matcher.Match(strings.ToLower(domainHost))
+	if r.matcher.Match(strings.ToLower(domainHost)) {
+		return true
+	}
+	asked := askedDomain(metadata)
+	return asked != "" && r.matcher.Match(strings.ToLower(asked))
 }
 
 func (r *DomainItem) String() string {
