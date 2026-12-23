@@ -2,6 +2,7 @@ package clashapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/protocol/group"
@@ -286,6 +288,24 @@ func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapte
 	return false
 }
 
+// testByGroup has the URL test group that holds an outbound with a result test it, after a test of
+// a client, begun at began, failed with err (podkop-engine). The URL of the client may be blocked
+// where those of the group are not, so its failure takes no result away; but no round comes for a
+// group at rest, and the outbound may be dead. Not after a lookup no DNS server replied to: the
+// test would be the second in a row, and the queries of every other outbound to that DNS server
+// would fail at once until it replies. A dial that is made apart from its caller (gRPC, XHTTP,
+// multiplex, SSH, the QUIC protocols) reports the end of the time only, not the lookup: the group
+// tests then, with one lookup for both its URLs (nameUnanswered in urltestgroup).
+func testByGroup(outboundManager adapter.OutboundManager, tag string, began time.Time, err error) {
+	if unanswered := (*dialer.UnansweredError)(nil); errors.As(err, &unanswered) {
+		return
+	}
+	if outbound, loaded := outboundManager.Outbound(tag); loaded {
+		urltestgroup.NoteTest(outboundManager, outbound, began)
+	}
+	go urltestgroup.TestMember(context.Background(), outboundManager, tag, false)
+}
+
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
@@ -304,9 +324,21 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
 		defer cancel()
 
+		began := time.Now()
 		delay, err := urltest.URLTest(ctx, url, proxy)
 		defer func() {
 			realTag := group.RealTag(proxy, N.NetworkTCP)
+			var urlTestGroups []adapter.URLTestGroup
+			for _, detour := range server.outbound.Outbounds() {
+				urlTestGroup, isURLTestGroup := detour.(adapter.URLTestGroup)
+				if isURLTestGroup && groupContains(server.outbound, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
+					urlTestGroups = append(urlTestGroups, urlTestGroup)
+				}
+			}
+			if err != nil && len(urlTestGroups) > 0 && server.urlTestHistory.LoadURLTestHistory(realTag) != nil {
+				testByGroup(server.outbound, realTag, began, err)
+				return
+			}
 			switch {
 			case server.urlTestHistory.URLTestSmoothed(realTag):
 				// a member whose delay is the median of the rounds of its groups keeps it: one
@@ -319,14 +351,7 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 					Delay: delay,
 				})
 			}
-			for _, detour := range server.outbound.Outbounds() {
-				urlTestGroup, isURLTestGroup := detour.(adapter.URLTestGroup)
-				if !isURLTestGroup {
-					continue
-				}
-				if !groupContains(server.outbound, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
-					continue
-				}
+			for _, urlTestGroup := range urlTestGroups {
 				urlTestGroup.PerformUpdateCheck()
 			}
 		}()

@@ -21,9 +21,9 @@ import (
 // the delay is the median of rounds, as one test is no round, and believed where it is not.
 //
 // TestMember has the group test the member as a round does: with its URLs, a second one when the
-// first does not answer, its limits and its median, and what it finds is written as that of a
-// round. The groups that hold the member select by it. It starts no rounds: a group at rest stays
-// at rest, and RoundsRun tells that it is.
+// first does not answer (not when the name of the server got no reply: nameUnanswered), its limits and
+// its median, and what it finds is written as that of a round. The groups that hold the member select
+// by it. It starts no rounds: a group at rest stays at rest, and RoundsRun tells that it is.
 
 // MemberResult is what TestMember came to.
 type MemberResult int
@@ -103,9 +103,11 @@ func TestMember(ctx context.Context, manager adapter.OutboundManager, tag string
 				return MemberTest{Result: MemberNotTested}
 			}
 		}
+		plan := roundPlan(g.links, g.interval, time.Now())
+		plan.alone = true
 		answered = g.alive(tag)
 		// on the context of the group: a caller that stops waiting does not cut the test
-		delays := urlTestOutboundsOf(g.ctx, g, manager, g.history, g.logger, []adapter.Outbound{member}, roundPlan(g.links, g.interval, time.Now()), g.interval, true, false, 1, slots)
+		delays := urlTestOutboundsOf(g.ctx, g, manager, g.history, g.logger, []adapter.Outbound{member}, plan, g.interval, true, false, 1, slots)
 		if delay, passed := delays[tag]; passed {
 			return MemberTest{Result: MemberPassed, Delay: delay}
 		}

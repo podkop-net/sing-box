@@ -88,8 +88,8 @@ type resolveParallelNetworkDialer struct {
 //
 // For the caller of a dialer a name that is not resolved is a failure to connect, whatever
 // the reply to the lookup was: the error keeps its text and no longer carries the code. Any
-// other error of a lookup is returned as it is (a deadline, a cancel, a failure that was
-// logged, a server that is not waited for), with what its callers read in it.
+// other error of a lookup is returned with what its callers read in it (a deadline, a failure
+// that was logged, a server that is not waited for), as an UnansweredError; a cancel as it is.
 func notResolved(err error) error {
 	var code interface {
 		error
@@ -98,7 +98,26 @@ func notResolved(err error) error {
 	if errors.As(err, &code) {
 		return E.New(err.Error())
 	}
-	return err
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	return &UnansweredError{err}
+}
+
+// UnansweredError is the failure of a dial for whose destination's name no DNS server gave a reply
+// (podkop-engine). It says nothing of the destination, and the DNS client counts such lookups: two
+// in a row, and it takes the server for silent (dns/client_silent.go). A reply without a code that
+// gave no address (none in it, a reply that was rejected) is not told from it.
+type UnansweredError struct {
+	Err error
+}
+
+func (e *UnansweredError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *UnansweredError) Unwrap() error {
+	return e.Err
 }
 
 func (d *resolveDialer) initialize() error {

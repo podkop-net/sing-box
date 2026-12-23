@@ -81,7 +81,8 @@ func resolveTestErrors(t *testing.T, inner N.Dialer, cause error) []error {
 
 // A name that is not resolved is a failure to connect: the error of the dialer says what the
 // lookup said and carries no response code, which a DNS client would take for the reply of
-// the DNS server whose dialer this is. What is no reply to the lookup stays as it is.
+// the DNS server whose dialer this is. What is no reply to the lookup keeps its cause and is told
+// from a reply (UnansweredError); a lookup that was cut says neither.
 func TestResolveDialerNameNotResolved(t *testing.T) {
 	t.Parallel()
 	for _, inner := range []N.Dialer{resolveTestDialer{}, resolveTestParallelDialer{}} {
@@ -90,11 +91,16 @@ func TestResolveDialerNameNotResolved(t *testing.T) {
 				require.EqualError(t, err, "lookup dns.example: "+code.Error(), "%T, call %d", inner, index)
 				var rcodeError dns.RcodeError
 				require.False(t, errors.As(err, &rcodeError), "%T, call %d: the error carries the response code %v", inner, index, rcodeError)
+				var unanswered *dialer.UnansweredError
+				require.False(t, errors.As(err, &unanswered), "%T, call %d: there was a reply", inner, index)
 			}
 		}
 		for _, cause := range []error{context.DeadlineExceeded, context.Canceled, dns.ErrServerSilent, os.ErrDeadlineExceeded} {
 			for index, err := range resolveTestErrors(t, inner, cause) {
 				require.ErrorIs(t, err, cause, "%T, call %d", inner, index)
+				require.EqualError(t, err, "lookup dns.example: "+cause.Error(), "%T, call %d", inner, index)
+				var unanswered *dialer.UnansweredError
+				require.Equal(t, cause != context.Canceled, errors.As(err, &unanswered), "%T, call %d: %v", inner, index, cause)
 			}
 		}
 	}

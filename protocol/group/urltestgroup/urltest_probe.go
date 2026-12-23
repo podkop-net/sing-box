@@ -209,6 +209,9 @@ type probePlan struct {
 	// (urltest.HistoryStorage.StoreURLTestSample); 0: the delay stored is the one measured
 	// (a test the Clash API asked for with its own URL)
 	keep int
+	// alone: a test of one member out of turn (TestMember), not of a round. It tries no second
+	// URL when the name of the member's server got no reply (nameUnanswered)
+	alone bool
 }
 
 // roundPlan is the plan of the round that begins at now: the rounds are numbered by the clock

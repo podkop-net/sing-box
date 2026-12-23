@@ -978,7 +978,8 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 				var testResult urlTestResult
 				testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, plan.links[0], detour, b.slots)
 				b.storeLinkResult(plan, tag, plan.links[0], testResult.err)
-				if testResult.err != nil && !roundEnded(b.ctx) && !serverNotReached(detour, testResult.err) {
+				if testResult.err != nil && !roundEnded(b.ctx) && !serverNotReached(detour, testResult.err) &&
+					!(plan.alone && nameUnanswered(detour, testResult.err)) {
 					// one URL that does not answer through a member is not the member down; a
 					// member whose own server was not reached is (urltest_dead.go)
 					if retry := plan.retryLink(b.history, tag); retry != "" {

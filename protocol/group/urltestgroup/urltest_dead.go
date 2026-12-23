@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/protocol/group"
@@ -43,6 +44,15 @@ const deadRoundsMost = 7
 func serverNotReached(member adapter.Outbound, err error) bool {
 	var dialErr *urltest.DialError
 	return errors.As(err, &dialErr) && serverOnlyDial(member)
+}
+
+// nameUnanswered tells a failed URL test through the member for whose server's name no DNS server gave a
+// reply (dialer.UnansweredError). A second URL needs the same name: two such lookups in a row, and the
+// DNS client takes the server that was asked for silent, for every other outbound too. A direct
+// outbound looks up the name in the URL, and the next URL has another.
+func nameUnanswered(member adapter.Outbound, err error) bool {
+	var unanswered *dialer.UnansweredError
+	return member.Type() != C.TypeDirect && errors.As(err, &unanswered)
 }
 
 // anyOutboundAnswers tells whether an outbound of the group, not a fallback, has a test
