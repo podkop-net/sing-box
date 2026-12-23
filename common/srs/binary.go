@@ -99,6 +99,12 @@ func read(reader io.Reader, recover bool, sets bool) (ruleSetCompat option.Plain
 		}
 		ruleSetCompat.Options.Rules = append(ruleSetCompat.Options.Rules, rule)
 	}
+	// podkop-engine: the checksum of the content is behind the last rule, and only a read to the
+	// end compares it. A damaged file whose rules can still be read is refused.
+	_, err = io.Copy(io.Discard, bReader)
+	if err != nil {
+		err = E.Cause(err, "check the content")
+	}
 	return
 }
 
