@@ -217,7 +217,7 @@ func (c *CacheFile) start() error {
 			db.Close()
 		} else if errors.Is(err, bboltErrors.ErrTimeout) {
 			continue
-		} else if !E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) {
+		} else if !E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) && !databaseTooCut(err) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
@@ -277,6 +277,10 @@ func (c *CacheFile) start() error {
 
 func checkDatabase(db *bbolt.DB) error {
 	return db.View(func(tx *bbolt.Tx) error {
+		err := checkEntries(tx) // podkop-engine: before bbolt's own check (database_check.go)
+		if err != nil {
+			return err
+		}
 		var checkErr error
 		for txErr := range tx.Check() {
 			if checkErr == nil {
