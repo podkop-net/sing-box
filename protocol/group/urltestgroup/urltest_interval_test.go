@@ -2,10 +2,12 @@ package urltestgroup
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,6 +67,10 @@ type testOutboundManager struct {
 func (m *testOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
 	member, loaded := m.members[tag]
 	return member, loaded
+}
+
+func (m *testOutboundManager) Outbounds() []adapter.Outbound {
+	return slices.Collect(maps.Values(m.members))
 }
 
 // The periodic test runs every interval: this group's own result from the previous round is

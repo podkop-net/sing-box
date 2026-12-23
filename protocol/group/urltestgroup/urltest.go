@@ -382,6 +382,7 @@ type URLTestGroup struct {
 	recheck                      atomic.Bool
 	lastRound                    atomic.Int64  // when the last round began, since epoch
 	roundEnd                     atomic.Int64  // when the last round ended, since epoch; 0: none did (oldestRival)
+	silenced                     atomic.Int64  // when a test out of turn last found a member silent that had answered, since epoch (ExtraRound)
 	roundDone                    atomic.Bool   // a round has tested the members (see selectAmong)
 	blockRetry                   time.Duration // the delay of the round retryBlock armed last; under updateAccess
 	blockRetryTimer              *time.Timer   // that round while it waits; under updateAccess
@@ -830,7 +831,7 @@ func (g *URLTestGroup) urlTestMembers(ctx context.Context, members []adapter.Out
 	}()
 	// the members that stay down rest from the periodic rounds (urltest_dead.go)
 	members = g.withoutResting(members, force)
-	result := urlTestOutboundsOf(ctx, g, g.outbound, g.history, g.logger, members, roundPlan(g.links, g.interval, time.Now()), g.interval, force, wait, concurrency)
+	result := urlTestOutboundsOf(ctx, g, g.outbound, g.history, g.logger, members, roundPlan(g.links, g.interval, time.Now()), g.interval, force, wait, concurrency, probeSlots)
 	if ctx.Err() == nil {
 		// a round cut short (a delay test of the Clash API that timed out) tested only some
 		g.roundDone.Store(true)
@@ -851,9 +852,11 @@ type urlTestBatch struct {
 	// group is the group whose round this is; nil for a test the Clash API asks for of
 	// outbounds that are not a group of this kind. What the round finds of a member is
 	// written by the group (memberUp, memberDown)
-	group   *URLTestGroup
-	logger  log.Logger
-	batch   *batch.Batch[any]
+	group  *URLTestGroup
+	logger log.Logger
+	batch  *batch.Batch[any]
+	// slots are the places its tests take (probeSlots); nil: none
+	slots   chan struct{}
 	checked map[string]bool
 	groups  []adapter.OutboundGroup
 	wait    bool
@@ -875,12 +878,13 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 const urlTestConcurrency = 10
 
 func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, plan probePlan, interval time.Duration, force bool, wait bool, concurrency int) map[string]uint16 {
-	return urlTestOutboundsOf(ctx, nil, outboundManager, history, logger, outbounds, plan, interval, force, wait, concurrency)
+	return urlTestOutboundsOf(ctx, nil, outboundManager, history, logger, outbounds, plan, interval, force, wait, concurrency, probeSlots)
 }
 
 // urlTestOutboundsOf is urlTestOutbounds for the round of a group, which writes what the
-// round finds of its members (nil: the history is written as it is).
-func urlTestOutboundsOf(ctx context.Context, owner *URLTestGroup, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, plan probePlan, interval time.Duration, force bool, wait bool, concurrency int) map[string]uint16 {
+// round finds of its members (nil: the history is written as it is). The tests take their places
+// among slots.
+func urlTestOutboundsOf(ctx context.Context, owner *URLTestGroup, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, plan probePlan, interval time.Duration, force bool, wait bool, concurrency int, slots chan struct{}) map[string]uint16 {
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](concurrency))
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
@@ -889,6 +893,7 @@ func urlTestOutboundsOf(ctx context.Context, owner *URLTestGroup, outboundManage
 		group:    owner,
 		logger:   logger,
 		batch:    b,
+		slots:    slots,
 		checked:  make(map[string]bool),
 		wait:     wait,
 		result:   make(map[string]uint16),
@@ -971,14 +976,14 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, plan probePlan, interv
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
 				var testResult urlTestResult
-				testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, plan.links[0], detour)
+				testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, plan.links[0], detour, b.slots)
 				b.storeLinkResult(plan, tag, plan.links[0], testResult.err)
 				if testResult.err != nil && !roundEnded(b.ctx) && !serverNotReached(detour, testResult.err) {
 					// one URL that does not answer through a member is not the member down; a
 					// member whose own server was not reached is (urltest_dead.go)
 					if retry := plan.retryLink(b.history, tag); retry != "" {
 						b.logger.Debug("outbound ", tag, " did not answer ", plan.links[0], ": ", testResult.err, "; trying ", retry)
-						testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, retry, detour)
+						testResult.delay, testResult.err = testOutbound(b.ctx, b.outbound, retry, detour, b.slots)
 						b.storeLinkResult(plan, tag, retry, testResult.err)
 					}
 				}

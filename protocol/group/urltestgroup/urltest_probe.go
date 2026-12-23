@@ -152,6 +152,18 @@ func (p *prober) reserve(hop any, now time.Time) time.Duration {
 	return 0
 }
 
+// note takes a connection through hop that was begun past the prober.
+func (p *prober) note(hop any, began time.Time) {
+	if p.spacing <= 0 {
+		return
+	}
+	p.access.Lock()
+	defer p.access.Unlock()
+	if next := began.Add(p.spacing); next.After(p.hops[hop]) {
+		p.hops[hop] = next
+	}
+}
+
 func sleepContext(ctx context.Context, wait time.Duration) error {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()

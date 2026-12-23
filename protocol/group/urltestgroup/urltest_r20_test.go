@@ -98,7 +98,7 @@ func TestProbeLimit(t *testing.T) {
 		done.Add(1)
 		go func() {
 			defer done.Done()
-			_, _ = testOutbound(context.Background(), nil, "http://www.example.com/generate_204", member)
+			_, _ = testOutbound(context.Background(), nil, "http://www.example.com/generate_204", member, probeSlots)
 		}()
 	}
 	require.Eventually(t, func() bool { return now.Load() == int32(cap(probeSlots)) }, 5*time.Second, 10*time.Millisecond)

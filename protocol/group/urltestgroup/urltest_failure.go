@@ -388,11 +388,11 @@ func (g *URLTestGroup) confirmWith(of func(*memberState) *memberConfirm, tag str
 // hellos are what operators' DPI freezes, and a small CPU lags under them.
 var probeSlots = make(chan struct{}, 4)
 
-// testOutbound runs one URL test of detour (probeOutbound) once one of probeSlots is free and
+// testOutbound runs one URL test of detour (probeOutbound) once one of slots is free and
 // the first server of detour may take a new connection (probes): the waits do not take the
 // time of the test. A test of detour with link another group runs is waited for instead.
-func testOutbound(ctx context.Context, manager adapter.OutboundManager, link string, detour adapter.Outbound) (uint16, error) {
-	return probes.test(ctx, manager, link, detour, probeSlots)
+func testOutbound(ctx context.Context, manager adapter.OutboundManager, link string, detour adapter.Outbound, slots chan struct{}) (uint16, error) {
+	return probes.test(ctx, manager, link, detour, slots)
 }
 
 // probeOutbound runs one URL test of detour, bounded by the TCP timeout.

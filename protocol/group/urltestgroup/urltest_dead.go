@@ -93,6 +93,13 @@ func (g *URLTestGroup) withoutResting(members []adapter.Outbound, force bool) []
 	return tested
 }
 
+// rests tells whether the periodic rounds pass the member over now.
+func (g *URLTestGroup) rests(tag string) bool {
+	g.deadAccess.Lock()
+	defer g.deadAccess.Unlock()
+	return time.Now().Before(g.state(tag).deadUntil) && !g.alive(tag)
+}
+
 // countDead takes what a round came to for the members it tested: one that has no result
 // has failed one round more, one that has a result none.
 func (g *URLTestGroup) countDead(tested []adapter.Outbound) {
