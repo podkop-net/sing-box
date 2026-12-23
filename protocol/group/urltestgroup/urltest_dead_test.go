@@ -131,3 +131,45 @@ func TestDeadMemberRests(t *testing.T) {
 	group.deadAccess.Unlock()
 	require.False(t, resting)
 }
+
+// A member that rests from the rounds passes a test outside them, the group takes it, and it dies
+// again without a word: the next round tests it, and it begins its rest anew.
+func TestRestEndsWithAPassedTest(t *testing.T) {
+	link, _ := testURL(t, 0)
+	back := newTestMember(C.TypeVLESS, "back", dialRefused)
+	other := newTestMember(C.TypeVLESS, "other", dialWorking)
+	group := restGroup(t, link, back, other)
+	aged := func(tag string, delay uint16) {
+		// not the delays of the rounds here, which the one in use would be compared by
+		group.history.DeleteURLTestHistory(tag)
+		group.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: time.Now().Add(-group.interval), Delay: delay})
+	}
+	group.memberDown("back", time.Now())
+	for range 4 {
+		aged("other", 200)
+		group.CheckOutbounds(group.ctx, false)
+		group.deadAccess.Lock()
+		if group.state("back").deadRounds < 4 {
+			group.state("back").deadUntil = time.Time{}
+		}
+		group.deadAccess.Unlock()
+	}
+	back.dials.Store(0)
+	aged("other", 200)
+	group.CheckOutbounds(group.ctx, false)
+	require.Zero(t, back.dials.Load(), "the control: it rests")
+
+	// as a client of the Clash API stores it
+	aged("other", 200)
+	aged("back", 20)
+	group.performUpdateCheck()
+	tcp, _ := selectedTags(group)
+	require.Equal(t, "back", tcp)
+	group.CheckOutbounds(group.ctx, false)
+	require.Equal(t, int32(1), back.dials.Load())
+	tcp, _ = selectedTags(group)
+	require.Equal(t, "other", tcp)
+	group.deadAccess.Lock()
+	defer group.deadAccess.Unlock()
+	require.Equal(t, 1, group.state("back").deadRounds)
+}

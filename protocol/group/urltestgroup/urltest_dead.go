@@ -28,7 +28,10 @@ import (
 // asked for through the Clash API), and not while no outbound of the group answers, or
 // while the one in use is held by the download test, frozen or throttled, and was taken for
 // want of another: then every member is what the group waits for, and all are tested at
-// every round as before.
+// every round as before. A member that has a result again, whoever found it (a client of the
+// Clash API, a round of another group, a test out of turn), has not stayed down: its failed
+// rounds are forgotten. The group may be on it by then, and a round that passed it over would
+// leave the group there if it died again.
 
 // deadRoundsMost bounds the rounds a member that stays down is passed over between two
 // tests of it. A bound on how late a server that came back is found while the group has
@@ -72,15 +75,17 @@ func (g *URLTestGroup) onHeld() bool {
 // answers or the one in use is held, else those that are not passed over for having stayed
 // down.
 func (g *URLTestGroup) withoutResting(members []adapter.Outbound, force bool) []adapter.Outbound {
-	if force || !g.anyOutboundAnswers() || g.onHeld() {
-		return members
-	}
+	all := force || !g.anyOutboundAnswers() || g.onHeld()
 	now := time.Now()
 	g.deadAccess.Lock()
 	defer g.deadAccess.Unlock()
 	tested := make([]adapter.Outbound, 0, len(members))
 	for _, member := range members {
-		if now.Before(g.state(member.Tag()).deadUntil) {
+		state := g.state(member.Tag())
+		switch {
+		case g.alive(member.Tag()):
+			state.deadRounds, state.deadUntil = 0, time.Time{}
+		case !all && now.Before(state.deadUntil):
 			continue
 		}
 		tested = append(tested, member)
