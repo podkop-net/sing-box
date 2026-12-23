@@ -283,6 +283,9 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	if response.StatusCode != http.StatusOK {
 		return nil, E.New("unexpected status: ", response.Status)
 	}
+	if response.ContentLength > mDNS.MaxMsgSize {
+		return nil, E.New("response too large: ", response.ContentLength, " bytes")
+	}
 	var responseMessage mDNS.Msg
 	if response.ContentLength > 0 {
 		responseBuffer := buf.NewSize(int(response.ContentLength))
@@ -293,9 +296,12 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		}
 		err = responseMessage.Unpack(responseBuffer.Bytes())
 	} else {
-		rawMessage, err = io.ReadAll(response.Body)
+		rawMessage, err = io.ReadAll(io.LimitReader(response.Body, mDNS.MaxMsgSize+1))
 		if err != nil {
 			return nil, err
+		}
+		if len(rawMessage) > mDNS.MaxMsgSize {
+			return nil, E.New("response too large: more than ", mDNS.MaxMsgSize, " bytes")
 		}
 		err = responseMessage.Unpack(rawMessage)
 	}
