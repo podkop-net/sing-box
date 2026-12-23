@@ -26,6 +26,10 @@ const (
 	reuseProbeRetryInterval = time.Minute
 	reuseDemoteFailureLimit = 3
 
+	// How long an idle connection is used again when its server names no time of its own: a path that
+	// forgets the connection without a word (a NAT, a filter) costs the next query its whole 10 s.
+	defaultTCPKeepaliveTimeout = 10 * time.Second
+
 	reuseProbeQueryIdA uint16 = 1
 	reuseProbeQueryIdB uint16 = 2
 )
@@ -503,7 +507,12 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	if err != nil {
 		return nil, err
 	}
-	return &multiplexConn{Conn: conn}, nil
+	mConn := &multiplexConn{Conn: conn}
+	if m.options.tcpKeepalive {
+		mConn.keepaliveTimeout.Store(int64(defaultTCPKeepaliveTimeout))
+		mConn.expiresAt.Store(monotonicNow() + int64(defaultTCPKeepaliveTimeout))
+	}
+	return mConn, nil
 }
 
 func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) (uint16, error) {
