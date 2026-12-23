@@ -72,6 +72,9 @@ The test interval. `3m` will be used if empty.
 
 The test tolerance in milliseconds. `50` will be used if empty.
 
+An outbound in use that answers is not left for one whose last test is older than its own by more
+than `interval` and 15 s: such a delay is not of the same time (podkop-engine).
+
 #### idle_timeout
 
 The idle timeout. `30m` will be used if empty.

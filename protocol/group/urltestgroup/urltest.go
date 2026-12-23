@@ -381,6 +381,7 @@ type URLTestGroup struct {
 	checking                     atomic.Bool
 	recheck                      atomic.Bool
 	lastRound                    atomic.Int64  // when the last round began, since epoch
+	roundEnd                     atomic.Int64  // when the last round ended, since epoch; 0: none did (oldestRival)
 	roundDone                    atomic.Bool   // a round has tested the members (see selectAmong)
 	blockRetry                   time.Duration // the delay of the round retryBlock armed last; under updateAccess
 	blockRetryTimer              *time.Timer   // that round while it waits; under updateAccess
@@ -590,7 +591,8 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 // selectAmong is Select without the members that skip says to pass over. The fastest of the
 // outbounds is chosen, by the tolerance, the member in use by the least of its recent delays
 // (inUseHistory); only when none of them is a candidate, the first fallback that is, in the
-// order of the list.
+// order of the list. A member in use that answers is not left for one whose result is of another
+// time (oldestRival).
 func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history *adapter.URLTestHistory) bool) (adapter.Outbound, bool) {
 	var minDelay uint16
 	var minOutbound adapter.Outbound
@@ -603,10 +605,12 @@ func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history
 	case N.NetworkUDP:
 		selected = g.selectedOutboundUDP.Load()
 	}
+	var oldest time.Time
 	// a fallback in use holds back no outbound: it is chosen only while none is a candidate
 	if selected != nil && !g.isFallback(selected) {
 		tag := group.RealTag(selected, network)
 		if history := g.history.LoadURLTestHistory(tag); history != nil && (skip == nil || !skip(tag, history)) {
+			oldest = g.oldestRival(history.Time)
 			minOutbound = selected
 			minDelay = view.delay(tag, g.inUseHistory(tag, history))
 		}
@@ -617,7 +621,7 @@ func (g *URLTestGroup) selectAmong(network string, skip func(tag string, history
 		}
 		tag := group.RealTag(detour, network)
 		history := g.history.LoadURLTestHistory(tag)
-		if history == nil || (skip != nil && skip(tag, history)) {
+		if history == nil || history.Time.Before(oldest) || (skip != nil && skip(tag, history)) {
 			continue
 		}
 		delay := view.delay(tag, history)
@@ -697,6 +701,25 @@ func (g *URLTestGroup) inUseHistory(tag string, history *adapter.URLTestHistory)
 		return history
 	}
 	return &adapter.URLTestHistory{Time: history.Time, Delay: least}
+}
+
+// oldestRival is the time from which on a result is set against the one of the member in use, that
+// was tested at tested (podkop-engine).
+//
+// The results of a group at rest stay as they were for hours. A test of the member in use alone
+// renews its delay only, and when it is slower now than it was, the old delay of any other member
+// takes the group away from it: to a server nobody has tested since, which may be dead. So a
+// result that is older than that of the member in use by more than an interval and the limit of a
+// test, as far apart as two rounds leave them, is not compared with it. A round of many members
+// may take longer than that: while one runs, and until the next is due, what counts is when it
+// began, not when it came to the member in use.
+func (g *URLTestGroup) oldestRival(tested time.Time) time.Time {
+	apart := g.interval + C.TCPTimeout
+	began, ended := g.epoch.Add(time.Duration(g.lastRound.Load())), time.Duration(g.roundEnd.Load())
+	if began.Before(tested) && (g.checking.Load() || ended != 0 && time.Since(g.epoch)-ended < apart) {
+		tested = began
+	}
+	return tested.Add(-apart)
 }
 
 func (g *URLTestGroup) isFallback(detour adapter.Outbound) bool {
@@ -796,6 +819,7 @@ func (g *URLTestGroup) urlTestMembers(ctx context.Context, members []adapter.Out
 	}
 	g.lastRound.Store(int64(time.Since(g.epoch)))
 	defer func() {
+		g.roundEnd.Store(max(int64(time.Since(g.epoch)), 1))
 		g.checking.Store(false)
 		g.access.Lock()
 		g.keepTicking()
