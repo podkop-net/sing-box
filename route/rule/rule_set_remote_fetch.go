@@ -356,10 +356,9 @@ func (s *RemoteRuleSet) apply(fetched *ruleSetFetched) error {
 		return s.ctx.Err()
 	}
 	s.fetchLoaded = true
-	eTagHeader := response.Header.Get("Etag")
-	if eTagHeader != "" {
-		s.lastEtag = eTagHeader
-	}
+	// an answer without an ETag has none: with that of the list before, a server that has the
+	// list before again would call it not modified, and this content would stay
+	s.lastEtag = response.Header.Get("Etag")
 	s.lastUpdated = time.Now()
 	if s.cacheFile != nil {
 		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{
