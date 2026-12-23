@@ -36,7 +36,9 @@ type TProxy struct {
 	router   adapter.Router
 	logger   log.ContextLogger
 	listener *listener.Listener
-	udpNat   *tun.UDPNat
+	// the address the loop guard compares with (adapter.InboundListenAddress)
+	listenAddress M.Socksaddr
+	udpNat        *tun.UDPNat
 	// the sockets UDP is written back through from other far ends than a session's first
 	// (podkop-engine, tproxy_writeback.go)
 	writeBack *writeBackCache
@@ -44,11 +46,12 @@ type TProxy struct {
 
 func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TProxyInboundOptions) (adapter.Inbound, error) {
 	tproxy := &TProxy{
-		Adapter:   inbound.NewAdapter(C.TypeTProxy, tag),
-		ctx:       ctx,
-		router:    router,
-		logger:    logger,
-		writeBack: newWriteBackCache(writeBackMost),
+		Adapter:       inbound.NewAdapter(C.TypeTProxy, tag),
+		ctx:           ctx,
+		router:        router,
+		logger:        logger,
+		listenAddress: listenAddressOf(options.ListenOptions),
+		writeBack:     newWriteBackCache(writeBackMost),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -93,6 +96,18 @@ func (t *TProxy) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	scope.Add(t.listener.Close)
 	return nil
+}
+
+// ListenAddress reports the address this inbound listens on. A connection to it was not meant
+// for another host: see adapter.InboundListenAddress.
+func (t *TProxy) ListenAddress() M.Socksaddr {
+	return t.listenAddress
+}
+
+// listenAddressOf is the address the listener binds, taken from the options: it is set before
+// any connection is accepted.
+func listenAddressOf(options option.ListenOptions) M.Socksaddr {
+	return M.SocksaddrFrom(options.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), options.ListenPort)
 }
 
 func (t *TProxy) InterfaceUpdated(ctx context.Context) {

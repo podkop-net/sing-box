@@ -2,10 +2,12 @@ package route
 
 import (
 	"io"
+	"net/netip"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -143,4 +145,84 @@ func TestWouldLoopToInboundWildcard(t *testing.T) {
 	// an override to another host, or to another port, is no loop
 	require.False(t, r.wouldLoopToInbound(&adapter.InboundContext{Inbound: "any4", Destination: M.ParseSocksaddr("8.8.8.8:53"), OriginDestination: accepted}, direct))
 	require.False(t, r.wouldLoopToInbound(&adapter.InboundContext{Inbound: "any4", Destination: M.ParseSocksaddr("192.168.1.1:5353"), OriginDestination: accepted}, direct))
+}
+
+type fakeNetworkManager struct {
+	adapter.NetworkManager
+	finder control.InterfaceFinder
+}
+
+func (m fakeNetworkManager) InterfaceFinder() control.InterfaceFinder { return m.finder }
+
+// The destination of a connection on a transparent inbound is what the client dials, so a
+// listener on every address sees destinations all over the network, some with its own port. Only
+// those that are addresses of this host come back to it; what passes to another host is not
+// refused, whatever its port. A listener on one address is reached at that address only.
+func TestWouldLoopToTransparentInbound(t *testing.T) {
+	t.Parallel()
+	finder := control.NewDefaultInterfaceFinder()
+	finder.UpdateInterfaces([]control.Interface{
+		{Index: 1, Name: "lo", Addresses: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("::1/128")}},
+		{Index: 2, Name: "br-lan", Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.1/24"), netip.MustParsePrefix("2001:db8::1/64"), netip.MustParsePrefix("fe80::1/64")}},
+	})
+	r := &Router{
+		network: fakeNetworkManager{finder: finder},
+		inbound: fakeInboundManager{inbounds: map[string]adapter.Inbound{
+			"one":  fakeListenInbound{addr: M.ParseSocksaddr("127.0.0.1:1602")},
+			"any4": fakeListenInbound{addr: M.ParseSocksaddr("0.0.0.0:1602")},
+			"any6": fakeListenInbound{addr: M.ParseSocksaddr("[::]:1602")},
+		}},
+	}
+	for _, test := range []struct {
+		inbound, destination string
+		loop                 bool
+	}{
+		{"one", "127.0.0.1:1602", true},
+		{"one", "192.168.1.1:1602", false},
+		{"one", "203.0.113.7:1602", false},
+		{"one", "[2001:db8::1]:1602", false},
+		{"any4", "127.0.0.1:1602", true},
+		{"any4", "127.0.0.9:1602", true},
+		{"any4", "192.168.1.1:1602", true},
+		{"any4", "192.168.1.1:443", false},
+		{"any4", "192.168.1.50:1602", false}, // a device of the LAN
+		{"any4", "203.0.113.7:1602", false},
+		{"any4", "[2001:db8::1]:1602", false}, // nobody listens there
+		{"any4", "[::1]:1602", false},
+		{"any6", "192.168.1.1:1602", true},
+		{"any6", "[2001:db8::1]:1602", true},
+		{"any6", "[::1]:1602", true},
+		{"any6", "[fe80::1%br-lan]:1602", true},
+		{"any6", "203.0.113.7:1602", false},
+		{"any6", "[2001:db8::50]:1602", false},
+		{"any6", "[2001:db8::1]:443", false},
+	} {
+		for _, inboundType := range []string{C.TypeTProxy, C.TypeRedirect} {
+			destination := M.ParseSocksaddr(test.destination)
+			tcp := &adapter.InboundContext{Inbound: test.inbound, InboundType: inboundType, Destination: destination, OriginDestination: destination}
+			require.Equal(t, test.loop, r.wouldLoopToInbound(tcp, fakeOutbound{typ: C.TypeDirect}), "%+v", test)
+			require.False(t, r.wouldLoopToInbound(tcp, fakeOutbound{typ: C.TypeSOCKS}), "%+v", test)
+			if inboundType == C.TypeTProxy {
+				// UDP: the original destination is the listen address (TProxy.NewPacketConnectionEx)
+				udp := &adapter.InboundContext{Inbound: test.inbound, InboundType: inboundType, Destination: destination, OriginDestination: r.inbound.(fakeInboundManager).inbounds[test.inbound].(fakeListenInbound).addr}
+				require.Equal(t, test.loop, r.wouldLoopToInbound(udp, fakeOutbound{typ: C.TypeDirect}), "UDP %+v", test)
+			}
+		}
+	}
+	// a name (FakeIP) is compared once it is dialed: the connection comes back with its address
+	require.False(t, r.wouldLoopToInbound(&adapter.InboundContext{Inbound: "any4", InboundType: C.TypeTProxy, Destination: M.Socksaddr{Fqdn: "loop.example", Port: 1602}}, fakeOutbound{typ: C.TypeDirect}))
+}
+
+// The addresses the system gives are compared as they come: IPv4 ones in the short form.
+func TestLocalAddressOfTheSystem(t *testing.T) {
+	t.Parallel()
+	finder := control.NewDefaultInterfaceFinder()
+	require.NoError(t, finder.Update())
+	r := &Router{network: fakeNetworkManager{finder: finder}}
+	for _, networkInterface := range finder.Interfaces() {
+		for _, prefix := range networkInterface.Addresses {
+			require.True(t, r.isLocalAddress(M.SocksaddrFrom(prefix.Addr(), 1).Unwrap().Addr), "%s", prefix)
+		}
+	}
+	require.False(t, r.isLocalAddress(netip.MustParseAddr("203.0.113.7")))
 }

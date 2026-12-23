@@ -652,8 +652,10 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 // back to the listen address of the inbound it arrived on. A direct inbound without an
 // override hands out its own address as the destination, expecting a rule to hijack it;
 // when nothing does, the connection falls to the direct outbound, which dials that address,
-// and the packet returns to the same inbound as a new session, round after round. Only the
-// direct outbound dials the raw destination, and only a return to the SAME inbound is a
+// and the packet returns to the same inbound as a new session, round after round. The same
+// happens to a transparent inbound (tproxy, redirect) when something on this host dials its
+// listen address: an outbound whose server is that address, or a name that resolves to it. Only
+// the direct outbound dials the raw destination, and only a return to the SAME inbound is a
 // loop: a connection chained to a different local inbound (a urltest member pointed at a
 // mixed inbound) goes through a proxy outbound to another inbound and is left alone.
 //
@@ -678,12 +680,46 @@ func (r *Router) wouldLoopToInbound(metadata *adapter.InboundContext, selectedOu
 	if !listen.Addr.IsValid() || metadata.Destination.Port != listen.Port {
 		return false
 	}
-	if listen.Addr.IsUnspecified() {
-		// a listener on every address is reached at any of them: a connection accepted on
-		// it carries the one it came in on as its original destination
-		return metadata.Destination.Addr == listen.Addr || (metadata.OriginDestination.Addr.IsValid() && metadata.Destination.Addr == metadata.OriginDestination.Addr)
+	if metadata.Destination.Addr == listen.Addr {
+		return true
 	}
-	return metadata.Destination.Addr == listen.Addr
+	if !listen.Addr.IsUnspecified() {
+		return false
+	}
+	// a listener on every address is reached at any of them
+	switch metadata.InboundType {
+	case C.TypeTProxy, C.TypeRedirect:
+		// The original destination of a transparent inbound is what the client dials, on this
+		// host or on any other: a connection that only passes, to the same port of another
+		// host, is no loop. One to an address of this host is.
+		return listensFor(listen.Addr, metadata.Destination.Addr) && r.isLocalAddress(metadata.Destination.Addr)
+	default:
+		// a connection accepted on it carries the one it came in on as its original destination
+		return metadata.OriginDestination.Addr.IsValid() && metadata.Destination.Addr == metadata.OriginDestination.Addr
+	}
+}
+
+// listensFor reports whether a listener on every address, listen, takes connections to the
+// family of address: 0.0.0.0 takes IPv4 only, :: takes both.
+func listensFor(listen netip.Addr, address netip.Addr) bool {
+	return address.Is4() || listen.Is6() && address.Is6()
+}
+
+// isLocalAddress reports whether address is one of this host: what is dialed to it goes to a
+// listener here, not out to the network.
+func (r *Router) isLocalAddress(address netip.Addr) bool {
+	if address.IsLoopback() {
+		return true
+	}
+	address = address.WithZone("")
+	for _, networkInterface := range r.network.InterfaceFinder().Interfaces() {
+		for _, prefix := range networkInterface.Addresses {
+			if prefix.Addr() == address {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Router) matchRule(

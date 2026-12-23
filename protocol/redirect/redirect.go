@@ -24,13 +24,16 @@ type Redirect struct {
 	router   adapter.Router
 	logger   log.ContextLogger
 	listener *listener.Listener
+	// the address the loop guard compares with (adapter.InboundListenAddress)
+	listenAddress M.Socksaddr
 }
 
 func NewRedirect(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.RedirectInboundOptions) (adapter.Inbound, error) {
 	redirect := &Redirect{
-		Adapter: inbound.NewAdapter(C.TypeRedirect, tag),
-		router:  router,
-		logger:  logger,
+		Adapter:       inbound.NewAdapter(C.TypeRedirect, tag),
+		router:        router,
+		logger:        logger,
+		listenAddress: listenAddressOf(options.ListenOptions),
 	}
 	redirect.listener = listener.New(listener.Options{
 		Context:           ctx,
@@ -52,6 +55,11 @@ func (h *Redirect) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	scope.Add(h.listener.Close)
 	return nil
+}
+
+// ListenAddress reports the address this inbound listens on, as that of TProxy.
+func (h *Redirect) ListenAddress() M.Socksaddr {
+	return h.listenAddress
 }
 
 func (h *Redirect) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
