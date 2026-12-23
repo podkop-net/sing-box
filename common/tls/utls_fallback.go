@@ -981,8 +981,11 @@ func (d *utlsFallbackDial) unanswered(destination M.Socksaddr) (bool, error) {
 		return true, nil
 	}
 	if !d.watched || now.Before(path.restUntil) {
-		// another dial has put the fallback to rest meanwhile
-		return false, E.New("ClientHello unanswered with ", last)
+		// Another dial has put the fallback to rest meanwhile. One that began before goes on as those of
+		// the rest do, over a new connection, which the dialer makes once more itself (dial_fallback.go).
+		// It is the queue of a slow uplink that holds the ClientHellos of a burst back: the first of them
+		// to be answered begins the rest, and the others are no worse off for having begun earlier.
+		return d.watched && d.attempts < utlsFallbackAttempts, E.New("ClientHello unanswered with ", last)
 	}
 	// another dial may have moved on already
 	if path.position == d.position {

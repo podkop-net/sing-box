@@ -888,6 +888,51 @@ func TestUTLSFallbackAnsweredAgain(t *testing.T) {
 	warnings.take()
 }
 
+// The ClientHellos of a burst wait in the queue of a slow uplink, or meet the same moment of loss. The first
+// that is answered after all puts the fallback to rest; the dials that began before make their connections
+// again, as those of the rest do, and do not fail after a single one.
+func TestUTLSFallbackRestBegunByAnotherDial(t *testing.T) {
+	setFallback(t, true)
+	quietLog(t)
+	for _, reality := range []bool{false, true} {
+		config, warnings := fallbackClient(t, "chrome", reality)
+		known := newDialOf(config)
+		hello := attemptName(t, known, "192.0.2.10")
+		known.answered(0x1301)
+		first, second, third := newDialOf(config), newDialOf(config), newDialOf(config)
+		for _, dial := range []fingerprintDial{first, second, third} {
+			require.Equal(t, hello, attemptName(t, dial, "192.0.2.10"))
+		}
+		lost(t, first)
+		attemptName(t, first, "192.0.2.10")
+		first.answered(0x1301)
+		warnings.take()
+
+		again, _ := second.unanswered(fallbackServer)
+		require.True(t, again, "reality %v: the dial ends after one connection", reality)
+		name, watched := attemptWatched(t, second, "192.0.2.10")
+		require.Equal(t, hello, name)
+		require.False(t, watched, "the rest goes on")
+		second.answered(0x1301)
+		require.Empty(t, warnings.take())
+
+		// one that is not answered then either is left to the dialer, which makes one more
+		again, _ = third.unanswered(fallbackServer)
+		require.True(t, again)
+		attemptName(t, third, "192.0.2.10")
+		again, err := third.unanswered(fallbackServer)
+		require.False(t, again)
+		require.Error(t, err)
+
+		// a dial of the rest says nothing new: the dialer makes its connection again, once
+		fourth := newDialOf(config)
+		attemptName(t, fourth, "192.0.2.10")
+		again, err = fourth.unanswered(fallbackServer)
+		require.False(t, again)
+		require.Error(t, err)
+	}
+}
+
 // When no candidate is answered, what drops the ClientHello does not choose by it, and the
 // fallback rests on the configured fingerprint as it is; twice as long when the next rest
 // begins soon after.
